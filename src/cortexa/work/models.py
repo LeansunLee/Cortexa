@@ -39,6 +39,7 @@ class Work(Identity, Base):
     priority: Mapped[str] = mapped_column(String(4), default="P2")
     status: Mapped[str] = mapped_column(String(24), default="todo", index=True)
     due_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    planned_start_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     source_type: Mapped[str] = mapped_column(String(32), default="manual")
     source_id: Mapped[uuid.UUID | None]
     source_message_id: Mapped[uuid.UUID | None]

@@ -15,6 +15,13 @@
       <section v-if="tab === 'works'" class="panel"><div class="actions"><button class="btn btn-primary" :disabled="project.status === 'archived'" @click="creatingWork=true">新建工作</button><SearchSelect v-model="selectedWork" :options="availableWorks.map(w=>({value:w.id,label:w.title}))" placeholder="选择现有工作" /><button class="btn btn-ghost" :disabled="!selectedWork || busy || project.status === 'archived'" @click="assign(selectedWork,project.id)">关联工作</button></div><p class="muted">关联工作会保留原执行状态、负责人及验收人。仅工作创建人或空间管理员可变更归属。</p><div v-for="w in works" :key="w.id" class="work-row"><router-link :to="`/works/${w.id}`">{{ w.title }}</router-link><span>{{ workStates[w.status] }}</span><span>{{ w.assignee_name }}</span><button v-if="w.permissions.project" class="btn btn-ghost btn-sm" :disabled="busy" @click="assign(w.id,null)">移出项目</button></div><p v-if="!works.length" class="muted">没有可见工作</p><router-link :to="{path:'/works',query:{project_id:project.id}}">查看完整工作列表 →</router-link></section>
       <section v-if="tab === 'deliverables'" class="panel"><article v-for="d in deliveries" :key="d.id" class="work-row delivery"><router-link :to="`/works/${d.work_id}`">{{ d.work_title }}</router-link><span>{{ d.accepted ? '已验收' : '待验收' }}</span><p class="preserve">{{ d.content }}</p><a v-if="d.filename" :href="`/api/works/${d.work_id}/deliverables/${d.id}/download`" @click.prevent="download(d)">{{ d.filename }}</a></article><p v-if="!deliveries.length" class="muted">没有可见交付物</p><button v-if="deliveryMore" class="btn btn-ghost" @click="moreDeliveries">加载更多</button></section>
       <section v-if="tab === 'activities'" class="panel"><div v-for="a in activities" :key="a.id" class="work-row"><span>{{ activityNames[a.action] || a.action }}</span><span>{{ a.data_json.title || states[a.data_json.status] || '' }}</span><small>{{ date(a.created_at) }}</small></div><p v-if="!activities.length" class="muted">暂无动态</p></section>
+      <section v-if="tab === 'gantt'" class="panel">
+        <div class="actions">
+          <SearchSelect v-model="ganttSort" :options="ganttSortOptions" placeholder="排序方式" aria-label="排序方式" />
+          <span class="gantt-legend muted"><i class="lg active"></i>进行中<i class="lg done"></i>已完成<i class="lg overdue"></i>已逾期<i class="lg idle"></i>未开始</span>
+        </div>
+        <WorkGantt :key="project.id" :tasks="sortedGantt" :project-due-at="project.due_at" />
+      </section>
       <section v-if="tab === 'agents'" class="panel">
         <p class="muted">Agent 需获得本项目的授权才能查看或操作：「使用」=仅查看项目信息与关联工作；「管理」=另可修改项目名称、截止时间并派发关联工作。未授权的 Agent 无法看到本项目内容。</p>
         <div v-for="g in project.agent_grants || []" :key="g.agent_id" class="work-row">
@@ -44,6 +51,7 @@ import { auth } from '../auth'
 import PageHeader from '../components/PageHeader.vue'
 import SearchSelect from '../components/SearchSelect.vue'
 import WorkEditor from '../components/WorkEditor.vue'
+import WorkGantt from '../components/WorkGantt.vue'
 import LlmContextHint from '../components/LlmContextHint.vue'
 const route=useRoute(),router=useRouter()
 const setPageTabTitle=inject('setPageTabTitle',()=>{})
@@ -53,13 +61,13 @@ const loading=ref(false),busy=ref(false),error=ref(''),editError=ref(''),editing
 const form=reactive({title:'',goal:'',scope:'',owner_id:'',status:'planned',member_ids:[]})
 const states={planned:'未开始',active:'进行中',completed:'已完成',archived:'已归档'}
 const statusOptions=[{value:'',label:'所有状态'},...Object.entries(states).map(([value,label])=>({value,label}))]
-const tabs=[['works','工作'],['deliverables','成果'],['activities','动态'],['agents','Agent 授权']]
+const tabs=[['works','工作'],['deliverables','成果'],['activities','动态'],['gantt','甘特图'],['agents','Agent 授权']]
 function cycleTab(dir,e){const btns=[...e.currentTarget.querySelectorAll('[role=tab]')];const next=btns[(btns.indexOf(document.activeElement)+dir+btns.length)%btns.length];const hit=tabs.find(t=>t[1]===next.textContent);if(hit){tab.value=hit[0];next.focus()}}
 const workStates={draft:'草稿',pending:'待处理',todo:'待开始',in_progress:'进行中',review:'待验收',completed:'已完成',rejected:'退回修改',cancelled:'已取消'}
 const activityNames={created:'创建项目',updated:'修改项目',archived:'归档项目',work_changed:'变更工作归属',agent_grants_changed:'变更 Agent 授权'}
 const date=v=>v?new Date(v).toLocaleString('zh-CN'):'未设置'
 let generation=0
-async function load(){const ticket=++generation;loading.value=true;error.value='';try{if(route.params.id){const id=route.params.id;const [p,w,d,a]=await Promise.all([api.get(`/projects/${id}`),workApi.list({view:'all',project_id:id}),api.get(`/projects/${id}/deliverables`),api.get(`/projects/${id}/activities`)]);if(ticket!==generation)return;project.value=p.data;works.value=w.data;deliveries.value=d.data;deliveryMore.value=d.data.length===50;activities.value=a.data;availableWorks.value=(await workApi.list({view:'created'})).data.filter(w=>w.project_id!==id)}else{const {data}=await api.get('/projects',{params:{search:search.value,status:status.value,offset:offset.value}});if(ticket===generation)rows.value=data}}catch(e){if(ticket===generation)error.value=e.response?.data?.detail || '加载项目失败'}finally{if(ticket===generation)loading.value=false}}
+async function load(){const ticket=++generation;loading.value=true;error.value='';ganttTasks.value=[];try{if(route.params.id){const id=route.params.id;const [p,w,d,a]=await Promise.all([api.get(`/projects/${id}`),workApi.list({view:'all',project_id:id}),api.get(`/projects/${id}/deliverables`),api.get(`/projects/${id}/activities`)]);if(ticket!==generation)return;project.value=p.data;works.value=w.data;deliveries.value=d.data;deliveryMore.value=d.data.length===50;activities.value=a.data;availableWorks.value=(await workApi.list({view:'created'})).data.filter(w=>w.project_id!==id)}else{const {data}=await api.get('/projects',{params:{search:search.value,status:status.value,offset:offset.value}});if(ticket===generation)rows.value=data}}catch(e){if(ticket===generation)error.value=e.response?.data?.detail || '加载项目失败'}finally{if(ticket===generation)loading.value=false}}
 async function edit(p){editError.value='';try{members.value=(await workApi.members()).data;editing.value=p;Object.assign(form,{title:p.title||'',goal:p.goal||'',scope:p.scope||'',owner_id:p.owner_id||auth.user?.id||'',status:p.status||'planned',member_ids:[...(p.member_ids||[])]});due.value=p.due_at?new Date(new Date(p.due_at)-new Date(p.due_at).getTimezoneOffset()*60000).toISOString().slice(0,16):''}catch{error.value='无法加载项目成员，请重试'}}
 async function save(){busy.value=true;editError.value='';try{const body={...form,due_at:due.value?new Date(due.value).toISOString():null};const {data}=editing.value.id?await api.patch(`/projects/${editing.value.id}`,body):await api.post('/projects',body);editing.value=null;await router.push(`/projects/${data.id}`);await load()}catch(e){editError.value=typeof e.response?.data?.detail==='string'?e.response.data.detail:'保存失败，请检查必填项'}finally{busy.value=false}}
 async function archive(){try{await api.post(`/projects/${project.value.id}/archive`);await load()}catch(e){error.value=e.response?.data?.detail||'归档失败'}}
@@ -78,10 +86,31 @@ async function setGrantLevel(g,v){await saveGrants((project.value.agent_grants||
 async function removeGrant(g){await saveGrants((project.value.agent_grants||[]).filter(x=>x.agent_id!==g.agent_id))}
 async function addGrant(){if(!grantDraft.agent_id||grantBusy.value)return;await saveGrants([...(project.value.agent_grants||[]),{agent_id:grantDraft.agent_id,level:grantDraft.level}])}
 
-watch(tab,t=>{if(t==='agents')loadAgents()});
+// ── 甘特图 ──
+const ganttTasks=ref([]),ganttSort=ref('start')
+const ganttSortOptions=[{value:'start',label:'按开始时间'},{value:'due',label:'按截止时间'},{value:'priority',label:'按优先级'}]
+const PRIO={P0:0,P1:1,P2:2,P3:3}
+const sortedGantt=computed(()=>{
+  const st=t=>new Date(t.planned_start_at||t.created_at||0).getTime()
+  const du=t=>t.due_at?new Date(t.due_at).getTime():Infinity
+  const list=[...ganttTasks.value]
+  if(ganttSort.value==='due')list.sort((a,b)=>du(a)-du(b)||st(a)-st(b))
+  else if(ganttSort.value==='priority')list.sort((a,b)=>(PRIO[a.priority]??9)-(PRIO[b.priority]??9)||st(a)-st(b))
+  else list.sort((a,b)=>st(a)-st(b)||du(a)-du(b))
+  return list
+})
+async function loadTimeline(){try{const {data}=await api.get(`/projects/${project.value.id}/timeline`);ganttTasks.value=data.tasks||[]}catch(e){error.value=e.response?.data?.detail||'加载甘特图数据失败'}}
+
+watch(tab,t=>{if(t==='gantt'&&project.value)loadTimeline();if(t==='agents')loadAgents()});
 watch(()=>route.params.id,()=>{tab.value='works';load()});watch([search,status],()=>{offset.value=0;load()});onMounted(load)
 </script>
 <style scoped>
 .project-page{font-size:13px;color:var(--text)}.panel{padding:20px;border:1px solid var(--border);border-radius:var(--radius);background:var(--surface-card);margin-bottom:16px}.project-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,320px),1fr));gap:16px}.project-card{display:flex;flex-direction:column;gap:10px;text-decoration:none;color:var(--text);margin:0}.card-heading{display:flex;align-items:flex-start;justify-content:space-between;gap:12px}.card-heading h3,.card-heading h2{margin:0;font-size:16px}.card-heading span,.muted,small{color:var(--text2)}.project-card p{margin:0;line-height:1.75;overflow-wrap:anywhere}progress{width:100%;height:6px;accent-color:var(--primary)}.filters,.actions{display:flex;flex-wrap:wrap;align-items:start;gap:10px;margin:12px 0}.filters input{flex:1}.filters>*{min-width:180px}.work-row{display:flex;flex-wrap:wrap;align-items:center;gap:12px;padding:12px 0;border-bottom:1px solid var(--border)}.work-row a{color:var(--primary);flex:1}.delivery p{width:100%}.preserve{white-space:pre-wrap;line-height:1.75;overflow-wrap:anywhere}.empty{text-align:center;color:var(--text2);padding:40px}.error{color:var(--danger)}input,textarea{padding:9px 12px;border:1px solid var(--border);border-radius:8px;color:var(--text);background:var(--surface);font:inherit;box-sizing:border-box}.project-overlay{position:fixed;inset:0;z-index:1000;background:var(--overlay);backdrop-filter:var(--glass-reading-backdrop,blur(8px));display:grid;place-items:center;padding:20px}.project-editor{width:min(640px,100%);max-height:85dvh;overflow:auto;box-sizing:border-box;background:var(--surface-dialog);box-shadow:var(--shadow-dialog)}.project-editor>label,.project-editor .filters>label{display:grid;gap:7px;margin:12px 0}.project-editor .filters>label{flex:1;margin:0}.project-editor fieldset{border:1px solid var(--border);border-radius:8px;max-height:180px;overflow:auto}.member{display:inline-flex;align-items:center;gap:6px;margin:6px 14px 6px 0}.project-editor .actions{justify-content:flex-end}
 .grant-agent{flex:1;font-weight:500}.grant-level{width:280px}
+.gantt-legend{display:inline-flex;align-items:center;font-size:12px}
+.gantt-legend .lg{width:14px;height:8px;border-radius:3px;display:inline-block;margin:0 5px 0 10px}
+.gantt-legend .lg.active{background:var(--primary)}
+.gantt-legend .lg.done{background:color-mix(in srgb,var(--primary) 45%,var(--text3))}
+.gantt-legend .lg.overdue{background:var(--danger)}
+.gantt-legend .lg.idle{background:color-mix(in srgb,var(--primary) 22%,var(--text3))}
 </style>

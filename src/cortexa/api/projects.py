@@ -1,15 +1,15 @@
 import uuid
 from typing import Literal
-from datetime import datetime
+from datetime import datetime, UTC
 from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel, ConfigDict, Field, field_validator
-from sqlalchemy import select, delete
+from sqlalchemy import select, delete, func
 from sqlalchemy.ext.asyncio import AsyncSession
 from cortexa.db.engine import get_db_session
 from cortexa.projects.models import Project, ProjectMember, ProjectActivity
 from cortexa.projects import service as s
 from cortexa.work import service as work
-from cortexa.work.models import Work, WorkDeliverable
+from cortexa.work.models import Work, WorkActivity, WorkDeliverable
 
 router = APIRouter(prefix='/projects', tags=['projects'])
 
@@ -140,6 +140,41 @@ async def deliverables(ident:uuid.UUID,offset:int=Query(0,ge=0),limit:int=Query(
     await s.get(db,ident)
     q=select(WorkDeliverable,Work.title,Work.status).join(Work,Work.id == WorkDeliverable.work_id).where(Work.project_id == ident,work.visibility(work.actor())).order_by(WorkDeliverable.created_at.desc()).offset(offset).limit(limit)
     return [{**work.serialize(d),'work_title':title,'accepted':status == 'completed'} for d,title,status in (await db.execute(q)).all()]
+
+
+@router.get('/{ident}/timeline')
+async def timeline(ident:uuid.UUID,db:AsyncSession=Depends(get_db_session)):
+    """项目甘特图数据：可见工作的计划/实际起止时间，一次聚合返回。"""
+    p = await s.get(db,ident)
+    rows = (await db.scalars(select(Work).where(
+        Work.project_id == ident, work.visibility(work.actor())).order_by(Work.created_at, Work.id))).all()
+    starts = {}
+    ids = [w.id for w in rows]
+    if ids:
+        acts = (await db.execute(select(WorkActivity.work_id, func.min(WorkActivity.created_at)).where(
+            WorkActivity.work_id.in_(ids), WorkActivity.action == 'started').group_by(WorkActivity.work_id))).all()
+        starts = {wid: ts for wid, ts in acts}
+    people = {}
+    human_ids = {w.assignee_id for w in rows if w.assignee_type == 'human'}
+    if human_ids:
+        from cortexa.security.models import User
+        people = {u.id: u.display_name for u in await db.scalars(select(User).where(User.id.in_(human_ids)))}
+    now = datetime.now(UTC)
+    tasks = [{
+        'id': str(w.id), 'title': w.title, 'status': w.status, 'priority': w.priority,
+        'assignee_type': w.assignee_type,
+        'assignee_name': people.get(w.assignee_id, 'Agent') if w.assignee_type == 'human' else 'Agent',
+        'planned_start_at': w.planned_start_at.isoformat() if w.planned_start_at else None,
+        'created_at': w.created_at.isoformat() if w.created_at else None,
+        'due_at': w.due_at.isoformat() if w.due_at else None,
+        'completed_at': w.completed_at.isoformat() if w.completed_at else None,
+        'started_at': starts[w.id].isoformat() if w.id in starts else None,
+        'overdue': bool(w.due_at and w.due_at < now and w.status not in {'completed','cancelled'}),
+    } for w in rows]
+    return {'project': {'title': p.title, 'status': p.status,
+            'due_at': p.due_at.isoformat() if p.due_at else None,
+            'created_at': p.created_at.isoformat() if p.created_at else None},
+            'tasks': tasks}
 
 
 @router.get('/{ident}/activities')

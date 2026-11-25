@@ -11,6 +11,7 @@
         <div class="form-grid">
           <label>负责人<SearchSelect v-model="form.assignee_id" :options="assigneeOptions" placeholder="选择空间成员" aria-label="负责人" /></label>
           <label>验收人<SearchSelect v-model="form.reviewer_id" :options="reviewerOptions" placeholder="选择验收人" aria-label="验收人" /></label>
+          <label>计划开始<input type="datetime-local" v-model="plannedStart" aria-label="计划开始时间" /></label>
           <label>截止时间<input type="datetime-local" v-model="due" /></label>
           <label>优先级<SearchSelect v-model="form.priority" :options="priorityOptions" placeholder="选择优先级" aria-label="优先级" /></label>
         </div>
@@ -40,6 +41,9 @@ const form = ref({ project_id: base.project_id || props.projectId || '', title: 
 const initialDue = base.due_at || base.suggested_due_at
 const date = initialDue ? new Date(initialDue) : null
 const due = ref(date ? new Date(date.getTime() - date.getTimezoneOffset() * 60000).toISOString().slice(0,16) : '')
+const initialPlanned = base.planned_start_at
+const pdate = initialPlanned ? new Date(initialPlanned) : null
+const plannedStart = ref(pdate ? new Date(pdate.getTime() - pdate.getTimezoneOffset() * 60000).toISOString().slice(0,16) : '')
 const projects = ref([])
 const projectOptions = computed(()=>[{value:'',label:'不属于项目'},...projects.value.filter(p=>p.status !== 'archived' || p.id===base.project_id).map(p=>({value:p.id,label:p.title}))])
 onMounted(async()=>{try{projects.value=(await api.get('/projects')).data}catch{error.value='项目列表加载失败，请刷新后重试'}})
@@ -79,7 +83,9 @@ async function save() {
   if (busy.value) return
   busy.value = true; error.value = ''
   try {
-    const payload = {...form.value, project_id: form.value.project_id || null, due_at: due.value ? new Date(due.value).toISOString() : null}
+    const payload = {...form.value, project_id: form.value.project_id || null,
+      due_at: due.value ? new Date(due.value).toISOString() : null,
+      planned_start_at: plannedStart.value ? new Date(plannedStart.value).toISOString() : null}
     if (!props.work && !props.candidate && props.conversationId) payload.source_conversation_id = props.conversationId
     const { data } = props.work ? await workApi.update(props.work.id, payload) : props.candidate
       ? await workApi.accept(props.candidate.id, payload) : await workApi.create(payload)
