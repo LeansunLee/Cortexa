@@ -1,9 +1,11 @@
 import { defineConfig } from 'vite'
 import vue from '@vitejs/plugin-vue'
 
+const APP_BASE = process.env.VITE_APP_BASE || ''
+
 export default defineConfig({
   plugins: [vue()],
-  base: '/static/dist/',
+  base: APP_BASE ? `${APP_BASE}/static/dist/` : '/static/dist/',
   server: {
     port: 5173,
     proxy: {

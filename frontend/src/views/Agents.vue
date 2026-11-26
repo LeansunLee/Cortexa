@@ -536,6 +536,7 @@
 
 <script setup>
 import { avatarUrl } from '../utils/avatar'
+import { APP_BASE } from '../basePath'
 import AgentAvatar from '../components/AgentAvatar.vue'
 import { can } from '../auth'
 import AgentResources from '../components/AgentResources.vue'
@@ -1325,7 +1326,7 @@ if (typeof document !== 'undefined') {
 
 const chatWithAgent = (agent) => {
   localStorage.setItem('chatAgentId', agent.id)
-  window.location.href = '/chat'
+  window.location.href = `${APP_BASE}/chat`
 }
 
 const duplicateAgent = async (agent) => {

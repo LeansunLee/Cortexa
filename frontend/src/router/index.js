@@ -1,6 +1,7 @@
 import { createRouter, createWebHistory } from 'vue-router'
 
 import { auth, can, canAdmin, refreshAuth } from '../auth'
+import { APP_BASE } from '../basePath'
 const routes = [
   { path: "/model-usage", component: () => import("../views/ModelUsage.vue"), meta: { superadmin: true } },
   { path: '/personalization', name: 'Personalization', component: () => import('../views/Personalization.vue') },
@@ -68,7 +69,7 @@ const routes = [
 ]
 
 const router = createRouter({
-  history: createWebHistory(),
+  history: createWebHistory(APP_BASE || undefined),
   routes
 })
 

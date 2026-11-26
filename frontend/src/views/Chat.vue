@@ -456,6 +456,7 @@
 <script setup>
 import AgentAvatar from '../components/AgentAvatar.vue'
 import { robotEvent } from '../components/robot/bus'
+import { APP_BASE } from '../basePath'
 import { highlightKeyContent } from '../utils/chatHighlights'
 import { inlineFormat, applyCitationMarkers, renderCitationMarkers } from '../utils/messageFormatting'
 import { Bot, MessageSquare, Send, Copy, Link, RefreshCw, Pencil, MoreHorizontal, Trash2, Clock, Cpu, Search, BookOpen, Database, ChevronDown, AlertCircle, Check, Brain, CheckCircle, FileText, Loader, Paperclip, Image, X, Bug, Globe, FolderOpen, Download, PanelRightOpen, ClipboardList, Plus } from 'lucide-vue-next'
@@ -979,7 +980,7 @@ const refreshGoal = async (convId, session) => {
   }
 }
 const loadQuestion = async (convId, session) => {
-  const response = await fetch(`/api/conversations/${convId}/question`, { headers: { 'X-Workspace-Id': currentWorkspace() } })
+  const response = await fetch(`${APP_BASE}/api/conversations/${convId}/question`, { headers: { 'X-Workspace-Id': currentWorkspace() } })
   if (response.ok) session.pendingQuestion = (await response.json()).question
 }
 let questionPollBusy = false
@@ -1385,13 +1386,13 @@ const sendMessage = async (decision = null) => {
   const displayText = text || (attachments.length > 0 ? '请查看我上传的附件' : '')
   if (!displayText && attachments.length === 0) return
 
-  let endpoint = `/api/conversations/${convId}/messages/stream`
+  let endpoint = `${APP_BASE}/api/conversations/${convId}/messages/stream`
   const projectIds = (session.projectRefs || []).map(p=>p.id)
   const workIds = (session.workRefs || []).map(w=>w.id)
   let body = { content: displayText, project_ids: projectIds, work_ids: workIds.length ? workIds : undefined, collaboration_drafts: collaborationDrafts, attachments: attachments.length ? attachments : undefined }
   if (goalMode) {
     if (session.goal?.status === 'WAITING' || session.goal?.recovery_allowed) {
-      endpoint = `/api/conversations/${convId}/goals/${session.goal.goal_id}/resume`
+      endpoint = `${APP_BASE}/api/conversations/${convId}/goals/${session.goal.goal_id}/resume`
       body = { content: displayText, revision: session.goal.revision, participants: goalParticipants }
     } else {
       const participants = goalParticipants
@@ -1401,16 +1402,16 @@ const sendMessage = async (decision = null) => {
         return
       }
       session.pendingGoalRequest ||= { signature, key: globalThis.crypto?.randomUUID?.() || `goal-${Date.now()}-${Math.random().toString(36).slice(2)}` }
-      endpoint = `/api/conversations/${convId}/goals/stream`
+      endpoint = `${APP_BASE}/api/conversations/${convId}/goals/stream`
       body = { content: displayText, project_ids:projectIds, idempotency_key: session.pendingGoalRequest.key, participants }
     }
   }
   if (isRecovery) {
-    endpoint = `/api/conversations/${convId}/goals/${session.goal.goal_id}/reconcile`
+    endpoint = `${APP_BASE}/api/conversations/${convId}/goals/${session.goal.goal_id}/reconcile`
     body = {}
   }
   if (isDecision) {
-    endpoint = `/api/conversations/${convId}/question/${decision.question_id}/${decision.recover ? 'recover' : 'answer'}`
+    endpoint = `${APP_BASE}/api/conversations/${convId}/question/${decision.question_id}/${decision.recover ? 'recover' : 'answer'}`
     body = decision.recover ? {} : { selected_indices: decision.selected_indices, text: decision.text }
     session.goalMode = Boolean(session.goal?.goal_id)
     robotEvent('task:resolved', { id: convId })

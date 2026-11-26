@@ -1,5 +1,6 @@
 import { reactive } from 'vue'
 import api from './api'
+import { APP_BASE } from './basePath'
 import { activatePreferences } from './utils/preferences.js'
 import { applyTheme, readTheme } from './utils/theme.js'
 import { applyAppearance } from './utils/appearance.js'
@@ -39,5 +40,5 @@ export async function logout() {
   await api.post('/auth/logout')
   auth.user = null
   setWorkspace('')
-  window.location.assign('/login')
+  window.location.assign(`${APP_BASE}/login`)
 }

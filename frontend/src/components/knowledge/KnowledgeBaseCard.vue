@@ -128,6 +128,7 @@
 import { ref, computed, watch, nextTick, onMounted, onBeforeUnmount, inject } from 'vue'
 import { PanelLeftOpen, PanelLeftClose, FolderOpen, Folder, FolderTree, FolderPlus, FolderInput, ChevronDown, ChevronUp, ChevronRight, Trash2, Search, RefreshCw, Files, Eye, Share2, Download, CalendarClock, ScrollText, FilePlus, Pencil, Power, Plus, MoreHorizontal, Copy, X, Info, Minimize2 } from 'lucide-vue-next'
 import { knowledgeApi, workApi } from '../../api'
+import { APP_BASE } from '../../basePath'
 import KnowledgeUpload from './KnowledgeUpload.vue'
 import LlmContextHint from '../LlmContextHint.vue'
 import SearchSelect from '../SearchSelect.vue'
@@ -210,7 +211,7 @@ const breadcrumbs = computed(() => folderAncestors(currentFolderId.value))
 const folderPath = folderId => [props.kb.name, ...folderAncestors(folderId).map(folder => folder.name)].join(' / ')
 const documentPath = doc => `${folderPath(doc.folder_id)} / ${doc.name}`
 const readablePath = computed(() => folderPath(currentFolderId.value))
-const resourcePath = computed(() => currentFolderId.value ? `/api/knowledge/${props.kb.id}/folders/${currentFolderId.value}` : `/api/knowledge/${props.kb.id}`)
+const resourcePath = computed(() => currentFolderId.value ? `${APP_BASE}/api/knowledge/${props.kb.id}/folders/${currentFolderId.value}` : `${APP_BASE}/api/knowledge/${props.kb.id}`)
 const copiedPath = computed(() => `路径：${readablePath.value}\nAPI：${resourcePath.value}`)
 const statusUpdating = ref(false), status = ref(props.kb.status || 'active')
 const pageSize = 10

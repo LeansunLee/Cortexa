@@ -1,7 +1,8 @@
 import axios from 'axios'
+import { APP_BASE } from '../basePath'
 
 const api = axios.create({
-  baseURL: '/api',
+  baseURL: `${APP_BASE}/api`,
   timeout: 60000,
   headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'Cortexa' }
 })
@@ -264,8 +265,8 @@ export const dataApi = {
 
 api.interceptors.response.use(response => response, error => {
   if (!error.config?.skipAuthRedirect) {
-    if (error.response?.status === 401 && location.pathname !== '/login') location.assign('/login')
-    if (error.response?.status === 403 && error.response?.data?.detail === '首次登录请先修改密码') location.assign('/change-password')
+    if (error.response?.status === 401 && location.pathname !== `${APP_BASE}/login`) location.assign(`${APP_BASE}/login`)
+    if (error.response?.status === 403 && error.response?.data?.detail === '首次登录请先修改密码') location.assign(`${APP_BASE}/change-password`)
   }
   return Promise.reject(error)
 })
