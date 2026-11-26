@@ -86,6 +86,8 @@ class SecurityMiddleware:
                     raise HTTPException(403, "不允许跨站请求")
             if path == "/api/auth/login" and request.method == "POST":
                 return await self.app(scope, receive, send)
+            if path == "/api/auth/dms/exchange" and request.method == "POST":
+                return await self.app(scope, receive, send)
             token = request.cookies.get(COOKIE, "")
             actor = await load_actor(token) if token else None
             if actor is None:

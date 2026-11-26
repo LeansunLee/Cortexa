@@ -10,6 +10,7 @@ const routes = [
   { path: "/works", component: () => import("../views/Works.vue") },
   { path: "/works/:id", component: () => import("../views/Works.vue") },
   { path: '/login', component: () => import('../views/Login.vue') },
+  { path: '/dms-sso', component: () => import('../views/DmsSso.vue') },
   { path: '/change-password', component: () => import('../views/Login.vue') },
   { path: '/my-agents', component: () => import('../views/MyAgents.vue'), meta: { permission: 'agent.use' } },
   { path: '/agent-operations/:agentId', name: 'AgentOperations', component: () => import('../views/AgentOperations.vue'), meta: { permission: 'agent.operate' } },
@@ -75,7 +76,7 @@ const router = createRouter({
 
 router.beforeEach(async to => {
   if (!auth.loaded) await refreshAuth()
-  if (!auth.user) return to.path === '/login' ? true : '/login'
+  if (!auth.user) return ['/login', '/dms-sso'].includes(to.path) ? true : '/login'
   if (auth.user.must_change_password && to.path !== '/change-password') return '/change-password'
   if (to.path === '/login') return '/'
   if (to.meta.permission && !can(to.meta.permission)) return '/'

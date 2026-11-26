@@ -1,5 +1,5 @@
 <template>
-  <router-view v-if="route.path === '/login' || route.path === '/change-password'" />
+  <router-view v-if="['/login', '/change-password', '/dms-sso'].includes(route.path)" />
   <div v-else class="app-layout">
     <aside class="sidebar" :class="{ collapsed: sidebarCollapsed }">
       <div class="sidebar-brand">
@@ -146,7 +146,7 @@ const pageTitles = {
   '/knowledge': '空间知识库', '/data-sources': '数据源', '/settings': '系统配置',
   '/personalization': '个性化设置', '/access': '用户与权限',
 }
-const isIdentityPage = () => ['/login', '/change-password'].includes(route.path)
+const isIdentityPage = () => ['/login', '/change-password', '/dms-sso'].includes(route.path)
 function openCurrentTab() {
   if (isIdentityPage() || !auth.user || !route.matched.length) return
   if ((route.meta.superadmin && !auth.user?.is_superadmin) || (route.meta.permission && !can(route.meta.permission)) || (route.meta.admin && !canAdmin())) return

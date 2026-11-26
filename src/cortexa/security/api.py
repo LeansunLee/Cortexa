@@ -662,3 +662,153 @@ async def user_identities(user_id: uuid.UUID, db: AsyncSession = Depends(get_db)
     require("identity.manage")
     rows = (await db.execute(select(ExternalIdentity).where(ExternalIdentity.user_id == user_id))).scalars()
     return [{k: getattr(i, k) for k in ["id", "provider_id", "tenant_id", "subject", "last_synced_at"]} for i in rows]
+
+
+class DmsExchange(BaseModel):
+    token: str = Field(min_length=1, max_length=4096)
+
+
+_DMS_PROVIDER_CODE = "dms"
+_DMS_SESSION_HOURS = 4  # DMS 无登出回调，无法联动撤销，SSO 会话从紧
+
+_PROFILE_FIELDS = ("name", "mobile", "type", "typeName", "roleNameList", "storeName", "distributorName")
+
+
+def _dms_sso_workspace_name() -> str:
+    import os
+
+    return os.getenv("DMS_SSO_WORKSPACE_NAME", "DMS 接入").strip() or "DMS 接入"
+
+
+async def _ensure_dms_provider(db: AsyncSession) -> IdentityProvider:
+    provider = (
+        await db.execute(select(IdentityProvider).where(IdentityProvider.code == _DMS_PROVIDER_CODE))
+    ).scalar_one_or_none()
+    if provider is None:
+        provider = IdentityProvider(
+            code=_DMS_PROVIDER_CODE, name="奔达 DMS", protocol="custom", issuer=None, enabled=True, field_mapping={}
+        )
+        db.add(provider)
+        await db.flush()
+    return provider
+
+
+async def _ensure_dms_membership(db: AsyncSession, user_id: uuid.UUID) -> None:
+    """JIT 用户统一进入 DMS 接入工作空间，挂普通成员角色；空间不存在则创建。"""
+    ws = (
+        await db.execute(select(Workspace).where(Workspace.name == _dms_sso_workspace_name(), Workspace.status == "active"))
+    ).scalar_one_or_none()
+    if ws is None:
+        ws = Workspace(name=_dms_sso_workspace_name(), description="DMS 单点登录用户的工作空间（自动创建）")
+        db.add(ws)
+        await db.flush()
+    member = Membership(user_id=user_id, workspace_id=ws.id, all_agents=False)
+    db.add(member)
+    await db.flush()
+    role = (await db.execute(select(Role).where(Role.code == "member"))).scalar_one_or_none()
+    if role is not None:
+        db.add(MemberRole(member_id=member.id, role_id=role.id))
+
+
+@router.post("/auth/dms/exchange")
+async def dms_exchange(payload: DmsExchange, request: Request, response: Response, db: AsyncSession = Depends(get_db)):
+    """DMS token 兑换 Cortexa 会话：checkLogin → 身份映射（首次 JIT 建号）→ 签发短会话。"""
+    from .dms import check_login, dms_configured
+
+    if not dms_configured():
+        raise HTTPException(503, "DMS 单点登录未配置，请联系管理员")
+    now = time.monotonic()
+    for key in list(_failures):
+        while _failures[key] and now - _failures[key][0] > 900:
+            _failures[key].popleft()
+        if not _failures[key]:
+            del _failures[key]
+    peer = request.client.host if request.client else "unknown"
+    rate_key = "dms-ip:" + peer
+    if len(_failures[rate_key]) >= 60:
+        raise HTTPException(429, "尝试过于频繁，请 15 分钟后重试")
+
+    token = payload.token.strip()
+    try:
+        user_info = await check_login(token)
+    except ValueError as reason:
+        _failures[rate_key].append(now)
+        audit(db, "login.dms.failed", peer, detail={"reason": reason.args[0]})
+        await db.commit()
+        raise HTTPException(401, reason.args[0]) from None
+
+    subject = str(user_info.get("id"))
+    provider = await _ensure_dms_provider(db)
+    identity = (
+        await db.execute(
+            select(ExternalIdentity).where(
+                ExternalIdentity.provider_id == provider.id,
+                ExternalIdentity.tenant_id == "",
+                ExternalIdentity.subject == subject,
+            )
+        )
+    ).scalar_one_or_none()
+    user = await db.get(User, identity.user_id) if identity else None
+    if user is None:
+        # 兜底：无绑定但同名影子账号已存在（历史数据），认领而不是重复建号
+        user = (
+            await db.execute(select(User).where(User.username == f"dms_{subject}"))
+        ).scalar_one_or_none()
+    created = False
+    if user is None:
+        user = User(
+            username=f"dms_{subject}",
+            display_name=str(user_info.get("name") or f"DMS 用户 {subject}"),
+            password_hash=None,
+            must_change_password=False,
+            source="dms",
+        )
+        db.add(user)
+        await db.flush()
+        created = True
+    if user.status != "active":
+        audit(db, "login.dms.failed", user.username, detail={"reason": "账号已停用", "subject": subject})
+        await db.commit()
+        raise HTTPException(401, "账号已停用，请联系管理员")
+    if identity is None:
+        identity = ExternalIdentity(
+            user_id=user.id,
+            provider_id=provider.id,
+            tenant_id="",
+            subject=subject,
+            profile={k: user_info.get(k) for k in _PROFILE_FIELDS if user_info.get(k) is not None},
+            last_synced_at=datetime.now(timezone.utc),
+        )
+        db.add(identity)
+    else:
+        identity.last_synced_at = datetime.now(timezone.utc)
+        identity.profile = {k: user_info.get(k) for k in _PROFILE_FIELDS if user_info.get(k) is not None}
+    if created:
+        await _ensure_dms_membership(db, user.id)
+
+    token_value = secrets.token_urlsafe(48)
+    expires = datetime.now(timezone.utc) + timedelta(hours=_DMS_SESSION_HOURS)
+    db.add(
+        LoginSession(
+            token_hash=token_digest(token_value), user_id=user.id, auth_version=user.auth_version, expires_at=expires
+        )
+    )
+    user.last_login_at = datetime.now(timezone.utc)
+    audit(
+        db,
+        "login.dms",
+        user.username,
+        detail={"subject": subject, "created": created, "source": "dms"},
+    )
+    await db.execute(delete(LoginSession).where(LoginSession.expires_at < datetime.now(timezone.utc)))
+    await db.commit()
+    response.set_cookie(
+        COOKIE,
+        token_value,
+        max_age=_DMS_SESSION_HOURS * 3600,
+        httponly=True,
+        secure=request.url.scheme == "https",
+        samesite="strict",
+        path="/",
+    )
+    return user_out(user)

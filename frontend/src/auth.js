@@ -42,3 +42,10 @@ export async function logout() {
   setWorkspace('')
   window.location.assign(`${APP_BASE}/login`)
 }
+export async function dmsExchange(token) {
+  const { data } = await api.post('/auth/dms/exchange', { token }, { skipAuthRedirect: true })
+  auth.user = data
+  const ids = data.memberships?.map(m => m.workspace_id) || []
+  if (!ids.includes(auth.workspaceId)) setWorkspace(ids[0] || '')
+  return data
+}
