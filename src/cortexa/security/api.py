@@ -680,6 +680,12 @@ def _dms_sso_workspace_name() -> str:
     return os.getenv("DMS_SSO_WORKSPACE_NAME", "DMS 接入").strip() or "DMS 接入"
 
 
+def _dms_sso_all_agents() -> bool:
+    import os
+
+    return os.getenv("DMS_SSO_ALL_AGENTS", "").strip().lower() in {"1", "true", "yes", "on"}
+
+
 async def _ensure_dms_provider(db: AsyncSession) -> IdentityProvider:
     provider = (
         await db.execute(select(IdentityProvider).where(IdentityProvider.code == _DMS_PROVIDER_CODE))
@@ -694,7 +700,11 @@ async def _ensure_dms_provider(db: AsyncSession) -> IdentityProvider:
 
 
 async def _ensure_dms_membership(db: AsyncSession, user_id: uuid.UUID) -> None:
-    """JIT 用户统一进入 DMS 接入工作空间，挂普通成员角色；空间不存在则创建。"""
+    """把 DMS 用户放入配置的工作空间（不存在则创建），挂普通成员角色。
+
+    幂等：每次登录调用；已存在成员关系时只按 DMS_SSO_ALL_AGENTS 提升
+    all_agents，不重置管理员事后调整的其他授权。
+    """
     ws = (
         await db.execute(select(Workspace).where(Workspace.name == _dms_sso_workspace_name(), Workspace.status == "active"))
     ).scalar_one_or_none()
@@ -702,12 +712,18 @@ async def _ensure_dms_membership(db: AsyncSession, user_id: uuid.UUID) -> None:
         ws = Workspace(name=_dms_sso_workspace_name(), description="DMS 单点登录用户的工作空间（自动创建）")
         db.add(ws)
         await db.flush()
-    member = Membership(user_id=user_id, workspace_id=ws.id, all_agents=False)
-    db.add(member)
-    await db.flush()
-    role = (await db.execute(select(Role).where(Role.code == "member"))).scalar_one_or_none()
-    if role is not None:
-        db.add(MemberRole(member_id=member.id, role_id=role.id))
+    member = (
+        await db.execute(select(Membership).where(Membership.user_id == user_id, Membership.workspace_id == ws.id))
+    ).scalar_one_or_none()
+    if member is None:
+        member = Membership(user_id=user_id, workspace_id=ws.id, all_agents=_dms_sso_all_agents())
+        db.add(member)
+        await db.flush()
+        role = (await db.execute(select(Role).where(Role.code == "member"))).scalar_one_or_none()
+        if role is not None:
+            db.add(MemberRole(member_id=member.id, role_id=role.id))
+    elif _dms_sso_all_agents() and not member.all_agents:
+        member.all_agents = True
 
 
 @router.post("/auth/dms/exchange")
@@ -783,8 +799,8 @@ async def dms_exchange(payload: DmsExchange, request: Request, response: Respons
     else:
         identity.last_synced_at = datetime.now(timezone.utc)
         identity.profile = {k: user_info.get(k) for k in _PROFILE_FIELDS if user_info.get(k) is not None}
-    if created:
-        await _ensure_dms_membership(db, user.id)
+    # 每次登录都幂等补齐成员关系：工作空间配置变更后老账号自动跟随，无需人工迁移
+    await _ensure_dms_membership(db, user.id)
 
     token_value = secrets.token_urlsafe(48)
     expires = datetime.now(timezone.utc) + timedelta(hours=_DMS_SESSION_HOURS)
