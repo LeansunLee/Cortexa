@@ -74,6 +74,9 @@ async def check_login(token: str) -> dict[str, Any]:
         raise ValueError("DMS 服务响应异常，请稍后重试") from None
     status = raw.get("status")
     ok = status is True or str(status).lower() == "true"
+    if not ok and raw.get("code") == 5001:
+        # 5001=签名错误：是 Cortexa 侧 key/secret 配置问题，不是用户 token 的锅
+        raise ValueError("DMS 单点登录签名配置有误，请联系管理员")
     if not ok or (raw.get("code") is not None and raw.get("code") != _SUCCESS_CODE):
         raise ValueError("DMS 登录已失效，请从 DMS 重新进入")
     user_info = (raw.get("data") or {}).get("userInfo")  # data 外层包装
