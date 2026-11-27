@@ -111,7 +111,14 @@ class ProviderInput(StrictModel):
     name: str = Field(min_length=1, max_length=160)
     protocol: Literal["oidc", "dingtalk", "custom"] = "oidc"
     issuer: str | None = Field(default=None, max_length=500)
-    field_mapping: dict[str, str] = Field(default_factory=dict)
+    field_mapping: dict = Field(default_factory=dict)
+
+
+class ProviderSsoBinding(StrictModel):
+    """身份源接入配置：单点登录用户落到的空间与初始授权。"""
+
+    workspace_id: uuid.UUID
+    all_agents: bool = False
 
 
 def user_out(user):
@@ -664,6 +671,42 @@ async def user_identities(user_id: uuid.UUID, db: AsyncSession = Depends(get_db)
     return [{k: getattr(i, k) for k in ["id", "provider_id", "tenant_id", "subject", "last_synced_at"]} for i in rows]
 
 
+@router.put("/admin/identity-providers/{provider_id}/sso-binding")
+async def set_provider_sso_binding(
+    provider_id: uuid.UUID, payload: ProviderSsoBinding, db: AsyncSession = Depends(get_db)
+):
+    """配置身份源的接入空间：单点登录用户首次进入时落到该空间。
+
+    写入 provider.field_mapping["sso"]，并启用该身份源。已有账号在下次
+    登录时自动同步（幂等），无需人工迁移。
+    """
+    require("identity.manage")
+    provider = await db.get(IdentityProvider, provider_id)
+    if provider is None:
+        raise HTTPException(404, "身份源不存在")
+    ws = await db.get(Workspace, payload.workspace_id)
+    if ws is None:
+        raise HTTPException(404, "工作空间不存在")
+    if ws.status != "active":
+        raise HTTPException(422, "该工作空间已归档，不能作为接入空间")
+    mapping = dict(provider.field_mapping or {}) if isinstance(provider.field_mapping, dict) else {}
+    mapping["sso"] = {
+        "workspace_id": str(ws.id),
+        "workspace_name": ws.name,
+        "all_agents": bool(payload.all_agents),
+    }
+    provider.field_mapping = mapping
+    provider.enabled = True
+    audit(
+        db,
+        "identity.sso_binding",
+        provider.code,
+        detail={"workspace": ws.name, "all_agents": bool(payload.all_agents)},
+    )
+    await db.commit()
+    return {"provider_id": provider.id, "enabled": True, "sso": mapping["sso"]}
+
+
 class DmsExchange(BaseModel):
     token: str = Field(min_length=1, max_length=4096)
 
@@ -699,31 +742,53 @@ async def _ensure_dms_provider(db: AsyncSession) -> IdentityProvider:
     return provider
 
 
-async def _ensure_dms_membership(db: AsyncSession, user_id: uuid.UUID) -> None:
-    """把 DMS 用户放入配置的工作空间（不存在则创建），挂普通成员角色。
+async def _ensure_dms_membership(db: AsyncSession, user_id: uuid.UUID, provider: IdentityProvider) -> None:
+    """把单点登录用户放入身份源绑定的工作空间，挂普通成员角色。
 
-    幂等：每次登录调用；已存在成员关系时只按 DMS_SSO_ALL_AGENTS 提升
-    all_agents，不重置管理员事后调整的其他授权。
+    绑定优先读 provider.field_mapping["sso"]（管理页可配），未配置时回退
+    环境变量（DMS_SSO_WORKSPACE_NAME / DMS_SSO_ALL_AGENTS）。
+    幂等：每次登录调用；已存在成员关系时只按配置提升 all_agents，
+    不重置管理员事后调整的其他授权。
     """
-    ws = (
-        await db.execute(select(Workspace).where(Workspace.name == _dms_sso_workspace_name(), Workspace.status == "active"))
-    ).scalar_one_or_none()
+    ws_id, all_agents, ws_name = await _resolve_sso_binding(db, provider)
+    ws = await db.get(Workspace, ws_id) if ws_id else None
     if ws is None:
-        ws = Workspace(name=_dms_sso_workspace_name(), description="DMS 单点登录用户的工作空间（自动创建）")
+        ws = (
+            await db.execute(select(Workspace).where(Workspace.name == ws_name, Workspace.status == "active"))
+        ).scalar_one_or_none()
+    if ws is None:
+        ws = Workspace(name=ws_name, description="单点登录用户的工作空间（自动创建）")
         db.add(ws)
         await db.flush()
     member = (
         await db.execute(select(Membership).where(Membership.user_id == user_id, Membership.workspace_id == ws.id))
     ).scalar_one_or_none()
     if member is None:
-        member = Membership(user_id=user_id, workspace_id=ws.id, all_agents=_dms_sso_all_agents())
+        member = Membership(user_id=user_id, workspace_id=ws.id, all_agents=all_agents)
         db.add(member)
         await db.flush()
         role = (await db.execute(select(Role).where(Role.code == "member"))).scalar_one_or_none()
         if role is not None:
             db.add(MemberRole(member_id=member.id, role_id=role.id))
-    elif _dms_sso_all_agents() and not member.all_agents:
+    elif all_agents and not member.all_agents:
         member.all_agents = True
+
+
+async def _resolve_sso_binding(db: AsyncSession, provider: IdentityProvider) -> tuple[uuid.UUID | None, bool, str]:
+    """解析身份源的工作空间绑定，返回 (空间ID, 是否授权全部 Agent, 空间名)。"""
+    cfg = ((provider.field_mapping or {}).get("sso") or {}) if isinstance(provider.field_mapping, dict) else {}
+    raw_id = cfg.get("workspace_id")
+    if raw_id:
+        try:
+            ws_id = uuid.UUID(str(raw_id))
+        except ValueError:
+            raise HTTPException(409, "身份源绑定的工作空间无效，请在权限管理中重新配置") from None
+        ws = await db.get(Workspace, ws_id)
+        if ws is None or ws.status != "active":
+            raise HTTPException(409, "身份源绑定的工作空间不存在或已归档，请在权限管理中重新配置")
+        return ws.id, bool(cfg.get("all_agents")), ws.name
+    # 未在管理页配置：回退环境变量，保持既有部署兼容
+    return None, _dms_sso_all_agents(), _dms_sso_workspace_name()
 
 
 @router.post("/auth/dms/exchange")
@@ -799,8 +864,8 @@ async def dms_exchange(payload: DmsExchange, request: Request, response: Respons
     else:
         identity.last_synced_at = datetime.now(timezone.utc)
         identity.profile = {k: user_info.get(k) for k in _PROFILE_FIELDS if user_info.get(k) is not None}
-    # 每次登录都幂等补齐成员关系：工作空间配置变更后老账号自动跟随，无需人工迁移
-    await _ensure_dms_membership(db, user.id)
+    # 每次登录都幂等补齐成员关系：绑定配置变更后老账号自动跟随，无需人工迁移
+    await _ensure_dms_membership(db, user.id, provider)
 
     token_value = secrets.token_urlsafe(48)
     expires = datetime.now(timezone.utc) + timedelta(hours=_DMS_SESSION_HOURS)

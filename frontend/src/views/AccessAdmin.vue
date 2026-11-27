@@ -20,7 +20,7 @@
       </template>
       <template v-if="tab==='resources'"><div class="toolbar"><div><h2>功能资源目录</h2><p>权限编码与后端操作绑定，通过角色分配。业务资源在空间成员授权中选择。</p></div></div><table><thead><tr><th>功能资源</th><th>权限编码</th><th>范围</th></tr></thead><tbody><tr v-for="p in permissions" :key="p.code"><td>{{p.name}}</td><td><code>{{p.code}}</code></td><td>{{p.scope==='system'?'系统':'工作空间'}}</td></tr></tbody></table></template>
       <template v-if="tab==='audit'"><div class="toolbar"><div><h2>安全审计</h2><p>最近 200 条登录、账号变更和授权操作，不记录密码。</p></div><button @click="load">刷新</button></div><table><thead><tr><th>时间</th><th>操作人</th><th>操作</th><th>目标</th><th>详情</th></tr></thead><tbody><tr v-for="a in logs" :key="a.id"><td>{{date(a.created_at)}}</td><td>{{a.actor||'未登录'}}</td><td>{{a.action}}</td><td class="mono">{{a.target||'—'}}</td><td><details><summary>查看</summary><pre>{{JSON.stringify(a.detail,null,2)}}</pre></details></td></tr></tbody></table></template>
-      <template v-if="tab==='identity'"><div class="toolbar"><div><h2>第三方身份预留</h2><p>登记身份来源与字段映射。实际单点登录和同步适配尚未启用。</p></div><button class="btn btn-primary" @click="openProvider()"><Plus :size="16" /> 登记来源</button></div><table><thead><tr><th>系统</th><th>编码</th><th>协议</th><th>身份地址</th><th>状态</th></tr></thead><tbody><tr v-for="p in providers" :key="p.id"><td>{{p.name}}</td><td>{{p.code}}</td><td>{{p.protocol}}</td><td>{{p.issuer||'—'}}</td><td><span class="pill">待接入</span></td></tr></tbody></table><div v-if="!providers.length" class="empty">尚未登记第三方身份来源。</div></template>
+      <template v-if="tab==='identity'"><div class="toolbar"><div><h2>第三方身份</h2><p>登记身份来源，并配置通过单点登录进入的用户落到哪个工作空间。已接入的账号在下次登录自动同步。</p></div><button class="btn btn-primary" @click="openProvider()"><Plus :size="16" /> 登记来源</button></div><table><thead><tr><th>系统</th><th>编码</th><th>协议</th><th>接入空间</th><th>状态</th><th>操作</th></tr></thead><tbody><tr v-for="p in providers" :key="p.id"><td>{{p.name}}</td><td>{{p.code}}</td><td>{{p.protocol}}</td><td>{{ssoWorkspace(p)||'—'}}<small v-if="ssoWorkspace(p)">{{ssoAllAgents(p)?'可使用全部已发布 Agent':'仅指定 Agent'}}</small></td><td><span class="pill" :class="{active:ssoWorkspace(p)}">{{ssoWorkspace(p)?'已接入':'待接入'}}</span></td><td class="row-actions"><button @click="openSsoBinding(p)">接入配置</button></td></tr></tbody></table><div v-if="!providers.length" class="empty">尚未登记第三方身份来源。</div></template>
     </section>
     <div v-if="dialog" class="dialog-backdrop" @click.self="!saving&&(dialog='')"><form class="dialog" @submit.prevent="save"><header><h2>{{ dialogTitle }}</h2><button type="button" :disabled="saving" @click="dialog=''">×</button></header><div class="dialog-content">
       <template v-if="dialog==='user'"><label>登录账号<input v-model.trim="form.username" :disabled="!!form.id" required pattern="[a-zA-Z0-9_.-]{3,80}" placeholder="3–80 位字母、数字、下划线" /></label><label>姓名<input v-model.trim="form.display_name" required maxlength="160" /></label><label v-if="!form.id">初始密码<input v-model="form.password" type="password" required minlength="8" maxlength="128" autocomplete="new-password" /><small>至少 8 位；首次登录强制修改。</small></label><label>邮箱<input v-model.trim="form.email" type="email" /></label><label>手机号<input v-model.trim="form.phone" maxlength="40" /></label></template>
@@ -29,6 +29,7 @@
       <template v-if="dialog==='systemRoles'"><p>{{form.display_name}} 的系统角色</p><div class="check-grid"><label v-for="r in roles.filter(r=>r.scope==='system')" :key="r.id" class="check"><input type="checkbox" v-model="form.role_ids" :value="r.id" />{{r.name}}</label></div></template>
       <template v-if="dialog==='member'"><label>用户<SearchSelect v-model="form.user_id" :disabled="!!form.id" placeholder="选择已有用户" :options="memberUserOptions" /></label><p class="field-title">空间角色（可多选）</p><div class="check-grid"><label v-for="r in roles.filter(r=>r.scope==='workspace')" :key="r.id" class="check"><input type="checkbox" v-model="form.role_ids" :value="r.id" />{{r.name}}</label></div><p class="field-title">可用 Agent</p><label class="check"><input type="checkbox" v-model="form.all_agents" />全部已发布 Agent，自动包含未来发布的 Agent</label><div v-if="!form.all_agents" class="check-grid agents-check"><label v-for="a in agentOptions" :key="a.id" class="check"><input type="checkbox" v-model="form.agent_ids" :value="a.id" />{{a.name}}<small v-if="a.status!=='active'">未发布</small></label><p v-if="!agentOptions.length">当前没有可分配的 Agent。</p></div><small>Agent 使用权限需要空间角色包含“使用获授权的已发布 Agent”。</small></template>
       <template v-if="dialog==='provider'"><label>来源名称<input v-model.trim="form.name" required /></label><label>唯一编码<input v-model.trim="form.code" required pattern="[a-z][a-z0-9_]{2,79}" /></label><label>协议<SearchSelect v-model="form.protocol" :options="providerProtocolOptions" /></label><label>身份提供方地址<input v-model.trim="form.issuer" type="url" /></label><label>字段映射（JSON）<textarea v-model="form.mapping" rows="4" placeholder='{"display_name":"name"}' /></label></template>
+      <template v-if="dialog==='ssoBinding'"><p>{{form.name}}（{{form.code}}）的单点登录用户在首次登录时自动加入该空间，并分配普通成员角色。</p><label>接入空间<SearchSelect v-model="form.workspace_id" :options="workspaceOptions" placeholder="选择工作空间" /></label><label class="check" style="margin-top:16px"><input type="checkbox" v-model="form.all_agents" />可使用该空间全部已发布 Agent（含未来新增）</label><small>不勾选时，用户仅能看到管理员单独授权的 Agent。配置保存后，已有账号在下次登录自动同步。</small></template>
       <div v-if="dialogError" class="notice error" role="alert">{{dialogError}}</div>
     </div><footer><button type="button" :disabled="saving" @click="dialog=''">取消</button><button type="submit" class="btn btn-primary" :disabled="saving">{{saving?'保存中…':'保存'}}</button></footer></form></div>
   </div>
@@ -40,7 +41,7 @@ import api from '../api'
 import OrganizationAdmin from '../components/OrganizationAdmin.vue'
 import { auth, can, refreshAuth } from '../auth'
 const tab=ref(''), loading=ref(false), saving=ref(false), error=ref(''), success=ref(''), dialog=ref(''), dialogError=ref(''), form=ref({}), search=ref('')
-const users=ref([]), members=ref([]), roles=ref([]), permissions=ref([]), logs=ref([]), providers=ref([]), userOptions=ref([]), agentOptions=ref([])
+const users=ref([]), members=ref([]), roles=ref([]), permissions=ref([]), logs=ref([]), providers=ref([]), userOptions=ref([]), agentOptions=ref([]), workspaces=ref([])
 const roleScopeOptions=[{value:'workspace',label:'工作空间'},{value:'system',label:'系统'}]
 const providerProtocolOptions=[{value:'oidc',label:'OIDC'},{value:'dingtalk',label:'钉钉'},{value:'custom',label:'自定义'}]
 const tabs=computed(()=>[
@@ -51,7 +52,7 @@ const tabs=computed(()=>[
 ].filter(t=>can(t.permission)))
 const filteredUsers=computed(()=>users.value.filter(u=>(u.username+' '+u.display_name).toLowerCase().includes(search.value.toLowerCase())))
 const memberUserOptions=computed(()=>[{value:'',label:'选择已有用户',disabled:true},...userOptions.value.map(u=>({value:u.id,label:u.display_name+'（'+u.username+'）'}))])
-const dialogTitle=computed(()=>({user:form.value.id?'编辑用户':'新建用户',reset:'重置密码',role:form.value.id?'编辑角色':'新建角色',member:'空间成员与 Agent 授权',systemRoles:'分配系统角色',provider:'登记身份来源'}[dialog.value]))
+const dialogTitle=computed(()=>({user:form.value.id?'编辑用户':'新建用户',reset:'重置密码',role:form.value.id?'编辑角色':'新建角色',member:'空间成员与 Agent 授权',systemRoles:'分配系统角色',provider:'登记身份来源',ssoBinding:'单点登录接入配置'}[dialog.value]))
 const ws=()=>auth.workspaceId
 const date=v=>v?new Date(v).toLocaleString('zh-CN',{hour12:false}):'—'
 const permissionName=code=>permissions.value.find(p=>p.code===code)?.name||code
@@ -66,7 +67,7 @@ async function load(){loading.value=true;error.value='';try{
  }
  if(['roles','resources'].includes(tab.value)){const result=await Promise.all([api.get('/admin/roles'),api.get('/admin/permissions')]);[roles.value,permissions.value]=result.map(r=>r.data)}
  if(tab.value==='audit')logs.value=(await api.get('/admin/audit')).data
- if(tab.value==='identity')providers.value=(await api.get('/admin/identity-providers')).data
+ if(tab.value==='identity'){const result=await Promise.all([api.get('/admin/identity-providers'),api.get('/workspaces')]);providers.value=result[0].data;workspaces.value=result[1].data.filter(w=>w.status==='active')}
 }catch(e){error.value=message(e)}finally{loading.value=false}}
 function open(type,data){dialogError.value='';form.value=data;dialog.value=type}
 function openUser(u){open('user',u?{...u}:{username:'',display_name:'',password:'',email:'',phone:''})}
@@ -74,6 +75,11 @@ function openReset(u){open('reset',{id:u.id,display_name:u.display_name,password
 function openRole(r){open('role',r?{...r,permissions:[...r.permissions]}:{name:'',code:'',scope:'workspace',permissions:[]})}
 function openMember(m){open('member',m?{...m,role_ids:[...m.role_ids],agent_ids:[...m.agent_ids]}:{user_id:'',role_ids:[],agent_ids:[],all_agents:false})}
 function openProvider(){open('provider',{code:'',name:'',protocol:'oidc',issuer:'',mapping:'{}'})}
+const workspaceOptions=computed(()=>workspaces.value.map(w=>({value:w.id,label:w.name})))
+const ssoBinding=p=>p.field_mapping?.sso||null
+const ssoWorkspace=p=>ssoBinding(p)?.workspace_name||''
+const ssoAllAgents=p=>Boolean(ssoBinding(p)?.all_agents)
+function openSsoBinding(p){const s=ssoBinding(p)||{};open('ssoBinding',{id:p.id,name:p.name,code:p.code,workspace_id:s.workspace_id||'',all_agents:Boolean(s.all_agents)})}
 async function openSystemRoles(u){try{const {data}=await api.get(`/admin/users/${u.id}/system-roles`);open('systemRoles',{id:u.id,display_name:u.display_name,role_ids:data})}catch(e){error.value=message(e)}}
 async function assignUser(u){tab.value='members';await load();if(error.value)return;const existing=members.value.find(m=>m.user_id===u.id);openMember(existing);if(!existing)form.value.user_id=u.id}
 async function changed(text){success.value=text;await refreshAuth();await load();setTimeout(()=>{success.value=''},4000)}
@@ -88,6 +94,7 @@ async function save(){saving.value=true;dialogError.value='';const f=form.value;
  if(dialog.value==='systemRoles')await api.put(`/admin/users/${f.id}/system-roles`,{role_ids:f.role_ids})
  if(dialog.value==='member')await api.put(`/admin/workspaces/${ws()}/members`,{user_id:f.user_id,role_ids:f.role_ids,agent_ids:f.agent_ids,all_agents:f.all_agents})
  if(dialog.value==='provider')await api.post('/admin/identity-providers',{code:f.code,name:f.name,protocol:f.protocol,issuer:f.issuer||null,field_mapping:JSON.parse(f.mapping)})
+ if(dialog.value==='ssoBinding')await api.put(`/admin/identity-providers/${f.id}/sso-binding`,{workspace_id:f.workspace_id,all_agents:Boolean(f.all_agents)})
  dialog.value='';await changed('已保存')
 }catch(e){dialogError.value=message(e)}finally{saving.value=false}}
 watch(tab,load)
