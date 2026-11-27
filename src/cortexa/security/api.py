@@ -83,6 +83,7 @@ class UserUpdate(StrictModel):
     email: str | None = Field(default=None, max_length=254)
     phone: str | None = Field(default=None, max_length=40)
     status: Literal["active", "disabled"] | None = None
+    is_superadmin: bool | None = None
 
 
 class PasswordReset(StrictModel):
@@ -320,9 +321,21 @@ async def managed_user(db, user_id):
 @router.patch("/admin/users/{user_id}")
 async def update_user(user_id: uuid.UUID, payload: UserUpdate, db: AsyncSession = Depends(get_db)):
     require("users.manage")
+    actor = actor_required()
     user = await managed_user(db, user_id)
-    if payload.status == "disabled" and (user.is_superadmin or user.id == actor_required().user_id):
+    if payload.status == "disabled" and (user.is_superadmin or user.id == actor.user_id):
         raise HTTPException(409, "不能停用超级管理员或当前账号")
+    if "is_superadmin" in payload.model_fields_set:
+        if not actor.superadmin:
+            raise HTTPException(403, "只有超级管理员可以变更超级管理员身份")
+        if user.id == actor.user_id and not payload.is_superadmin:
+            raise HTTPException(409, "不能取消自己的超级管理员身份")
+        if not payload.is_superadmin and user.is_superadmin:
+            others = await db.scalar(
+                select(User.id).where(User.is_superadmin == True, User.id != user.id, User.status == "active")
+            )
+            if others is None:
+                raise HTTPException(409, "系统至少需要保留一名可用的超级管理员")
     for k, v in payload.model_dump(exclude_unset=True).items():
         if v is None and k in ("display_name", "status"):
             raise HTTPException(422, "名称和状态不能为空")
