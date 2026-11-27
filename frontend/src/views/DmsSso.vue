@@ -24,8 +24,24 @@ const router = useRouter()
 const busy = ref(true)
 const error = ref('')
 
+// DMS 外部系统 iframe 的拼接规则（见 DMS chunk-2d21ee8b）：
+//   src = host + '#' + dmsRoutePath + '?token=' + loginToken
+// 即 token 落在 hash 里，而 hash 在 history 模式下不会被 vue-router 解析，
+// 所以 query 和 hash 两条路径都要读。
+function readToken() {
+  const query = String(route.query.token || '').trim()
+  if (query) return query
+  const hash = window.location.hash || ''
+  const mark = hash.indexOf('?')
+  if (mark >= 0) {
+    const fromHash = new URLSearchParams(hash.slice(mark + 1)).get('token')
+    if (fromHash) return fromHash.trim()
+  }
+  return ''
+}
+
 onMounted(async () => {
-  const token = String(route.query.token || '').trim()
+  const token = readToken()
   if (!token) {
     error.value = '缺少 DMS 登录凭证。'
     busy.value = false

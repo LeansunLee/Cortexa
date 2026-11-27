@@ -76,6 +76,16 @@ const router = createRouter({
 
 router.beforeEach(async to => {
   if (!auth.loaded) await refreshAuth()
+  // DMS 外部系统 iframe 会把登录 token 拼在 hash 里（host + '#/path?token=...'），
+  // history 模式不解析 hash，未登录时把 token 转交给 SSO 页兑换。
+  if (!auth.user && to.path !== '/dms-sso') {
+    const hash = window.location.hash || ''
+    const mark = hash.indexOf('?')
+    if (mark >= 0) {
+      const token = new URLSearchParams(hash.slice(mark + 1)).get('token')
+      if (token) return { path: '/dms-sso', query: { token } }
+    }
+  }
   if (!auth.user) return ['/login', '/dms-sso'].includes(to.path) ? true : '/login'
   if (auth.user.must_change_password && to.path !== '/change-password') return '/change-password'
   if (to.path === '/login') return '/'
