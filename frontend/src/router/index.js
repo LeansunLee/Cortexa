@@ -75,10 +75,10 @@ const router = createRouter({
 })
 
 router.beforeEach(async to => {
-  if (!auth.loaded) await refreshAuth()
-  // DMS 外部系统 iframe 会把登录 token 拼在 hash 里（host + '#/path?token=...'），
-  // history 模式不解析 hash，未登录时把 token 转交给 SSO 页兑换。
-  if (!auth.user && to.path !== '/dms-sso') {
+  // DMS 外部系统 iframe 会把登录 token 拼在 hash 里（host + '#/path?token=...'）。
+  // 先处理它：避免白跑一次 /auth/me 401，也保证每次从 DMS 进入都以 DMS 当前
+  // 身份为准（同一台电脑换人登录 DMS 时不会沿用上一个人的会话）。
+  if (to.path !== '/dms-sso') {
     const hash = window.location.hash || ''
     const mark = hash.indexOf('?')
     if (mark >= 0) {
@@ -86,6 +86,7 @@ router.beforeEach(async to => {
       if (token) return { path: '/dms-sso', query: { token } }
     }
   }
+  if (!auth.loaded) await refreshAuth()
   if (!auth.user) return ['/login', '/dms-sso'].includes(to.path) ? true : '/login'
   if (auth.user.must_change_password && to.path !== '/change-password') return '/change-password'
   if (to.path === '/login') return '/'

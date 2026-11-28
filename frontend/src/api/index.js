@@ -264,7 +264,9 @@ export const dataApi = {
 }
 
 api.interceptors.response.use(response => response, error => {
-  if (!error.config?.skipAuthRedirect) {
+  // SSO 兑换期间尚未持有会话，首屏并行请求的 401 不能把用户踢去本地登录页
+  const onSsoPage = location.pathname.endsWith('/dms-sso')
+  if (!error.config?.skipAuthRedirect && !onSsoPage) {
     if (error.response?.status === 401 && location.pathname !== `${APP_BASE}/login`) location.assign(`${APP_BASE}/login`)
     if (error.response?.status === 403 && error.response?.data?.detail === '首次登录请先修改密码') location.assign(`${APP_BASE}/change-password`)
   }

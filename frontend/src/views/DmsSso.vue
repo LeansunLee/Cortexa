@@ -16,11 +16,11 @@
 
 <script setup>
 import { onMounted, ref } from 'vue'
-import { useRoute, useRouter } from 'vue-router'
-import { auth, dmsExchange, refreshAuth } from '../auth'
+import { useRoute } from 'vue-router'
+import { dmsExchange } from '../auth'
+import { APP_BASE } from '../basePath'
 
 const route = useRoute()
-const router = useRouter()
 const busy = ref(true)
 const error = ref('')
 
@@ -49,19 +49,14 @@ onMounted(async () => {
   }
   try {
     await dmsExchange(token)
-    // 凭证只允许出现一次：立即从地址栏清除，避免进入历史记录
-    window.history.replaceState(null, '', window.location.pathname)
-    if (!auth.user) await refreshAuth()
-    if (!auth.user) {
-      error.value = '登录状态未能建立。'
-      busy.value = false
-      return
-    }
-    await router.replace('/chat')
   } catch (e) {
     error.value = e?.response?.data?.detail || 'DMS 登录已失效。'
     busy.value = false
+    return
   }
+  // 兑换成功后主动整页跳转：用已下发的会话重新初始化应用。
+  // 避免与首屏并行请求（无 Cookie 的 401）竞态，也顺手把地址栏里的 token 丢掉。
+  window.location.replace(`${APP_BASE}/`)
 })
 </script>
 
