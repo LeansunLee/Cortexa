@@ -1,0 +1,41 @@
+# Cortexa 联网搜索用的本地 SearXNG 配置模板
+# 部署位置：/opt/cortexa-searxng/settings.yml，配合 deploy/cortexa-searxng.service
+# secret_key 用 `openssl rand -hex 32` 生成后填入。
+use_default_settings:
+  engines:
+    keep_only:
+      - 360search
+      - bing
+      - yandex
+
+general:
+  instance_name: "Cortexa Search"
+
+server:
+  secret_key: "<openssl rand -hex 32>"
+  limiter: false
+  image_proxy: false
+  public_instance: false
+
+search:
+  safe_search: 0
+  default_lang: zh-CN
+  autocomplete: ""
+  formats:
+    - html
+    - json          # Cortexa 以 JSON 方式调用，必须开启
+
+# 国内网络下默认引擎（google/ddg 等）不可达，只用可用的三个
+engines:
+  - name: bing
+    base_url: https://cn.bing.com
+    disabled: false
+    weight: 0.4
+  - name: 360search
+    disabled: false
+  - name: yandex
+    disabled: false
+
+outgoing:
+  request_timeout: 6.0
+  max_request_timeout: 8.0

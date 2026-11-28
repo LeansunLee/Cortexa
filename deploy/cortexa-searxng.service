@@ -1,0 +1,20 @@
+[Unit]
+Description=Cortexa SearXNG internal search
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/cortexa-searxng-app
+Environment=SEARXNG_SETTINGS_PATH=/opt/cortexa-searxng/settings.yml
+Environment=SEARXNG_CACHE_PATH=/var/lib/cortexa-searxng
+Environment=XDG_CACHE_HOME=/var/lib/cortexa-searxng
+ExecStart=/opt/cortexa-searxng-app/venv/bin/gunicorn --bind 127.0.0.1:8888 --workers 1 --threads 4 --timeout 40 searxng_app:app
+Restart=on-failure
+RestartSec=5
+PrivateTmp=true
+NoNewPrivileges=true
+ProtectSystem=full
+MemoryLimit=450M
+
+[Install]
+WantedBy=multi-user.target
