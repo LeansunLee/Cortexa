@@ -25,7 +25,7 @@ _NONCE_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz012345678
 _SUCCESS_CODE = 3001
 
 
-def _settings() -> tuple[str, str, str]:
+def dms_settings() -> tuple[str, str, str]:
     base = os.getenv("DMS_SSO_BASE_URL", _DEFAULT_BASE_URL).strip().rstrip("/")
     key = os.getenv("DMS_SSO_KEY", "").strip()
     secret = os.getenv("DMS_SSO_SECRET", "").strip()
@@ -33,11 +33,11 @@ def _settings() -> tuple[str, str, str]:
 
 
 def dms_configured() -> bool:
-    _, key, secret = _settings()
+    _, key, secret = dms_settings()
     return bool(key and secret)
 
 
-def _sign(*values: str) -> str:
+def dms_sign(*values: str) -> str:
     joined = "".join(sorted(values))
     return hashlib.sha1(joined.encode("utf-8")).hexdigest()
 
@@ -48,12 +48,12 @@ async def check_login(token: str) -> dict[str, Any]:
     失败统一抛 ValueError，message 为可直接展示给用户的文案；
     网络层失败不重试（DMS 网关对高频探测限流）。
     """
-    base, key, secret = _settings()
+    base, key, secret = dms_settings()
     if not (key and secret):
         raise ValueError("DMS 单点登录未配置，请联系管理员")
     nonce = "".join(secrets.choice(_NONCE_ALPHABET) for _ in range(16))
     timestamp = str(int(time.time()))
-    sign = _sign(key, nonce, timestamp, secret, token)
+    sign = dms_sign(key, nonce, timestamp, secret, token)
     form = {
         "dmsKey": key,
         "nonceStr": nonce,
