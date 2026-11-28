@@ -732,9 +732,18 @@ const testEditSource = async () => {
 }
 
 const saveSource = async () => {
+  const s = editingSource.value
+  // 后端 DataSourceCreate 是 extra=forbid，只接受这五个字段；
+  // 直接展开整个对象会带 workspace_id/status/created_at 等被 422 拒绝。
+  const payload = {
+    name: s.name,
+    description: s.description ?? null,
+    type: s.type,
+    config: s.config ?? {},
+    credential_id: s.credential_id || ''
+  }
   try {
-    const { id, ...payload } = editingSource.value
-    await dataApi.updateSource(id, payload)
+    await dataApi.updateSource(s.id, payload)
     editingSource.value = null
     await loadSources()
     showToast('数据源更新成功')

@@ -26,6 +26,7 @@ dependencies = [
     "pillow>=11,<13",
     "jsonschema>=4.23,<5",
     "psycopg[binary]>=3.2,<4",
+    "aiomysql>=0.3,<1",
     "cryptography>=50.0.1",
     "langchain-mcp-adapters>=0.3.2",
 ]
