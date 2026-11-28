@@ -46,14 +46,16 @@
   </section>
 </template>
 <script setup>
-import { ref, onMounted } from 'vue'
+import { ref, onMounted, watch } from 'vue'
 import { Plus } from 'lucide-vue-next'
 import { workApi } from '../api'
 import WorkCard from './WorkCard.vue'
 import WorkEditor from './WorkEditor.vue'
 const props = defineProps({ conversationId: String, message: Object, autoExtract: Boolean })
 const items = ref([]), busy = ref(false), error = ref(''), editing = ref(null), creatingManual = ref(false), acting = ref(false)
-async function load() {
+let autoHandled = Boolean(props.autoExtract)
+let queuedLoad = Promise.resolve()
+async function runLoad() {
   if (!props.message.id) return
   busy.value = true; error.value = ''
   try {
@@ -66,6 +68,10 @@ async function load() {
     }))
   } catch { error.value = '工作建议暂不可用' } finally { busy.value = false }
 }
+function load() {
+  queuedLoad = queuedLoad.then(runLoad, runLoad)
+  return queuedLoad
+}
 async function ignore(c) { acting.value = true; try { await workApi.ignore(c.id); items.value = items.value.filter(x => x.id !== c.id) } catch { error.value = '忽略失败，请重试' } finally { acting.value = false } }
 function closeEditor() { editing.value = null; creatingManual.value = false }
 function saved(w) {
@@ -76,6 +82,13 @@ function saved(w) {
   closeEditor()
 }
 onMounted(load)
+// The message may appear while the reply is still finalizing (sending/streaming true), so
+// auto-extract is only enabled later without remounting this component. Retry once it becomes available.
+watch(() => props.autoExtract, enabled => {
+  if (!enabled || autoHandled) return
+  autoHandled = true
+  load()
+})
 </script>
 <style scoped>
 .work-candidates { margin-top:16px; padding:0; border-radius:12px; }
