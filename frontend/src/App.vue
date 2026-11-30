@@ -111,8 +111,8 @@
       </div>
     </Transition>
 
-    <!-- Experimental: global 3D assistant (hides via its own persisted setting) -->
-    <RobotAssistant />
+    <!-- 虚拟形象（3D 助手）暂时屏蔽；恢复时把 ROBOT_ASSISTANT_ENABLED 改回 true -->
+    <RobotAssistant v-if="ROBOT_ASSISTANT_ENABLED" />
   </div>
 </template>
 
@@ -130,6 +130,9 @@ const route = useRoute(), router = useRouter()
 import { workspaceApi } from './api'
 import PageTabPanel from './components/PageTabPanel.vue'
 import RobotAssistant from './components/robot/RobotAssistant.vue'
+
+// 虚拟形象（3D 助手）暂时屏蔽，需要恢复时改为 true
+const ROBOT_ASSISTANT_ENABLED = false
 
 const pageTabs = ref([])
 const tabBar = ref(null)
