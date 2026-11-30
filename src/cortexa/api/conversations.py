@@ -42,7 +42,7 @@ from cortexa.memory.service import retrieve_memories, format_memories_for_prompt
 from cortexa.collaboration.mention_parser import parse_mentions, fuzzy_match_agent
 from cortexa.collaboration.schemas import AgentHandoff, AgentHandoffResult, DEFAULT_LIMITS
 from cortexa.collaboration.manager import execute_handoff, list_collaboration_agents, stream_handoff
-from cortexa.tools.runtime import DATA_QUERY_GROUNDING_FAILURE, MarkupGuard, bind_tools_for_first_response, called_required_tool, promote_text_tool_calls, should_require_business_tool, strip_text_tool_markup
+from cortexa.tools.runtime import MarkupGuard, bind_tools_for_first_response, called_required_tool, grounding_failure_message, promote_text_tool_calls, should_require_business_tool, strip_text_tool_markup
 from cortexa.runtime.shadow import shadow_enabled, goal_shadow_entry, can_read_goal_trace, visible_trace
 from cortexa.runtime.capture import CapabilityCapture, capability_shadow_enabled
 from cortexa.runtime.adapters import tool_adapter, retrieval_adapter, agent_adapter
@@ -436,7 +436,7 @@ async def create_message(
                         response = await first_model.ainvoke(llm_messages)
                         response = promote_text_tool_calls(response, data_tools)
                         if required_business_tools and not called_required_tool(response, required_business_tools):
-                            reply_content = DATA_QUERY_GROUNDING_FAILURE
+                            reply_content = grounding_failure_message(data_tools)
                             response = None
                         # Handle tool calls in a loop
                         max_iterations = 5
@@ -2217,7 +2217,7 @@ async def create_message_stream(
                         response = promote_text_tool_calls(response, data_tools)
 
                         if required_business_tools and response is not None and not called_required_tool(response, required_business_tools):
-                            full_reply = DATA_QUERY_GROUNDING_FAILURE
+                            full_reply = grounding_failure_message(data_tools)
                             token_count += 1
                             yield f"data: {json.dumps({'type': 'token', 'content': full_reply}, ensure_ascii=False)}\n\n"
                             response = None

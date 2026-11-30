@@ -267,8 +267,8 @@ async def invoke_with_tools(model, messages, tools, usage=None, required_tools=N
     """Bounded tool loop with optional mandatory first-turn business grounding."""
     from langchain_core.messages import ToolMessage
     from cortexa.tools.runtime import (
-        DATA_QUERY_GROUNDING_FAILURE,
         bind_tools_for_first_response,
+        grounding_failure_message,
         called_required_tool,
         promote_text_tool_calls,
     )
@@ -286,7 +286,7 @@ async def invoke_with_tools(model, messages, tools, usage=None, required_tools=N
             usage.add(response)
         if iteration == 0 and required_tools and not called_required_tool(response, required_tools):
             from langchain_core.messages import AIMessage
-            return AIMessage(content=DATA_QUERY_GROUNDING_FAILURE)
+            return AIMessage(content=grounding_failure_message(tools))
         if not getattr(response, "tool_calls", None):
             return response
         history.append(response)

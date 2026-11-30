@@ -12,6 +12,13 @@ DATA_QUERY_GROUNDING_FAILURE = (
     "请重试；系统不会使用历史回答或模型推测补写结果。"
 )
 
+# 当本轮同时可用联网搜索时，追加一句说明，避免用户以为是系统故障。
+DATA_QUERY_GROUNDING_FAILURE_WITH_WEB = (
+    "本轮已匹配到可用的数据查询能力，但模型没有成功发起查询，因此无法提供可靠的业务数据。"
+    "请重试；系统不会使用历史回答或模型推测补写结果。"
+    "若你问的是公开信息而非业务数据，请明确说明，以便改用联网搜索。"
+)
+
 
 _TEXT_TOOL_CALL_BLOCK_RE = re.compile(
     r"<tool_call>\s*<function\s*=\s*([A-Za-z0-9_\-\.]+)\s*>(.*?)</function>\s*</tool_call>",
@@ -49,6 +56,14 @@ def strip_text_tool_markup(content: str) -> str:
     if start != -1:
         cleaned = cleaned[:start]
     return cleaned.strip()
+
+
+def grounding_failure_message(tools: Sequence[Any] | None = None) -> str:
+    """按本轮可用工具选择提示文案：可用联网搜索时说明如何改用。"""
+    names = {str(getattr(t, "name", "") or "") for t in (tools or [])}
+    if "web_search" in names:
+        return DATA_QUERY_GROUNDING_FAILURE_WITH_WEB
+    return DATA_QUERY_GROUNDING_FAILURE
 
 
 def promote_text_tool_calls(response: Any, tools: Sequence[Any]):
@@ -188,20 +203,54 @@ def should_require_business_tool(query: str | None, business_tools: Sequence[Any
         text,
     ):
         return False
-    action_pattern = (
-        r"查询|查一下|查下|查找|检索|搜索|筛选|列出|列表|明细|有哪些|多少|几(个|家|条)?|"
-        r"统计|汇总|核实|确认|给我|帮我看|看一下|看下"
+    # 通用动词（查/看/搜索/给…）本身不代表要查业务库：它们同样用于公开信息
+    # 类提问（"查下最近的新闻"）。这些动词只有在同时出现业务主题词时才强制
+    # 走数据查询；强业务动词（列出/统计/明细/筛选…）仍直接触发。
+    # 强业务动词：只在业务语境里出现，命中即要求数据查询。
+    strong_pattern = (
+        r"列出|列表|明细|统计|汇总|筛选|多少|几(个|家|条)|有多少|对比|排名|占比|"
+        r"哪些|哪个|多少家"
     )
-    if re.search(action_pattern, text, re.I):
+    if re.search(strong_pattern, text, re.I):
         return True
+    # 通用动词：公开信息类问题也会用（"查下最近的新闻"），必须同时命中业务主题
+    # 才强制走数据查询，否则不强制。
+    weak_pattern = r"查询|查一下|查下|查找|检索|搜索|看一下|看下|看看|给我|帮我看|核实|确认"
+    if re.search(weak_pattern, text, re.I):
+        return _mentions_business_topic(text, business_tools)
+    # 没有动词：只有当用户提到某个业务能力的名词时才要求数据查询。
+    return _mentions_business_topic(text, business_tools)
 
-    # Generic noun-only follow-ups such as "有哪些..." may omit the capability
-    # name. Use configured tool descriptions as vocabulary instead of hardcoding
-    # any domain entities or enum values.
-    vocab_parts = []
+
+def _mentions_business_topic(text: str, business_tools: Sequence[Any]) -> bool:
+    """用户是否提到了某个数据能力覆盖的业务主题。
+
+    工具名形如 query_<uuid>，描述形如"查询数据能力：门店…"。只从描述里的业务
+    名词取词，避免用工具名或通用词做匹配。
+    """
+    vocab_parts: list[str] = []
     for tool in business_tools:
-        for attr in ("name", "description"):
-            value = getattr(tool, attr, "") or ""
-            vocab_parts.extend(re.findall(r"[一-鿿A-Za-z0-9_]{2,}", str(value)))
-    vocab = {part for part in vocab_parts if part not in {"查询", "数据能力", "工具", "状态", "数量", "总数", "结果"}}
-    return any(part in text for part in vocab)
+        description = str(getattr(tool, "description", "") or "")
+        match = re.search(r"查询数据能力：([^。；;\n]+)", description)
+        source = match.group(1) if match else description
+        vocab_parts.extend(re.findall(r"[一-鿿A-Za-z0-9_]{2,}", source))
+    # 丢弃通用词与单字词（省/市/区等），避免"查下城市的新闻"这类误命中。
+    vocab = {
+        part
+        for part in vocab_parts
+        if len(part) >= 2
+        and part
+        not in {"查询", "数据能力", "工具", "状态", "数量", "总数", "结果", "数据", "查询数据能力", "补充提示词"}
+    }
+    if not vocab:
+        return False
+    if any(part in text for part in vocab):
+        return True
+    # 口语化说法（"单店"对应"门店"）用字符覆盖判定：业务名词中过半字符出现在
+    # 用户输入里即视为命中。词长已限制为 >= 2，避免单字造成误命中。
+    for part in vocab:
+        chars = set(part)
+        if chars and len(chars & set(text)) / len(chars) >= 0.5:
+            return True
+    return False
+

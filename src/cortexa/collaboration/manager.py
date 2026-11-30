@@ -22,7 +22,7 @@ from cortexa.agents.usage import UsageTotals
 from cortexa.agents.prompts import build_system_prompt, reference_message, handoff_message
 from cortexa.agents.knowledge import retrieve_knowledge
 from cortexa.agents.retrieval import plan_retrieval, web_reference, history_text, limited_history
-from cortexa.tools.runtime import DATA_QUERY_GROUNDING_FAILURE, bind_tools_for_first_response, called_required_tool, should_require_business_tool
+from cortexa.tools.runtime import bind_tools_for_first_response, called_required_tool, grounding_failure_message, should_require_business_tool
 from cortexa.memory.service import retrieve_memories, format_memories_for_prompt
 from datetime import datetime, timezone
 from typing import Any, AsyncGenerator
@@ -513,7 +513,7 @@ async def _execute_target_agent(
         first_model = bind_tools_for_first_response(llm, data_tools, required_business_tools)
         response = await call_model(first_model)
         if required_business_tools and not called_required_tool(response, required_business_tools):
-            content = DATA_QUERY_GROUNDING_FAILURE
+            content = grounding_failure_message(data_tools)
             streamed_content.clear()
             if on_token is not None:
                 await on_token(content)
