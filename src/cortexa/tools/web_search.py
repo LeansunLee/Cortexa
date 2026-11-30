@@ -103,7 +103,7 @@ def _blocklist():
     return re.compile("|".join(re.escape(t) for t in terms), re.IGNORECASE)
 
 
-def parse_results(payload: dict, provider: str, max_results: int):
+def parse_results(payload: dict, provider: str, max_results: int, site_policy=None):
     if not isinstance(payload, dict):
         raise ValueError("无效响应")
     if provider == "bocha":
@@ -135,6 +135,8 @@ def parse_results(payload: dict, provider: str, max_results: int):
         snippet = BeautifulSoup(str(snippet), "html.parser").get_text(" ", strip=True)[:700]
         if blocked.search(f"{title} {snippet} {url}"):
             continue
+        if site_policy is not None and not site_policy.allows(url):
+            continue
         seen.add(url)
         results.append({"title": title, "url": url, "snippet": snippet})
         if len(results) >= max_results:
@@ -142,14 +144,16 @@ def parse_results(payload: dict, provider: str, max_results: int):
     return results
 
 
-async def search_public_web(query: str, max_results: int = 5):
+async def search_public_web(query: str, max_results: int = 5, site_policy=None):
     start = time.monotonic()
     provider, setting, key = search_config()
     if not setting or (provider != "searxng" and not key):
         return {"query": query, "results": [], "error": "联网搜索尚未配置有效服务或 API Key，请联系管理员；本次未发起联网搜索。"}
     headers = {"Content-Type": "application/json"}
     if provider == "searxng":
-        body = {"q": query, "format": "json", "language": "zh-CN", "categories": "general"}
+        # 站点收敛会在结果级过滤，多取一些原始结果，过滤后仍能凑满条数
+        fetch_size = max_results if site_policy is None or not site_policy.active else max(max_results * 4, 20)
+        body = {"q": query, "format": "json", "language": "zh-CN", "categories": "general", "count": fetch_size}
         headers["X-Real-IP"] = "127.0.0.1"
     elif provider == "bocha":
         headers["Authorization"] = f"Bearer {key}"
@@ -172,11 +176,14 @@ async def search_public_web(query: str, max_results: int = 5):
                         content.extend(chunk)
                         if len(content) > 1_000_000:
                             raise ValueError("搜索响应过大")
-                results = parse_results(json.loads(content), provider, max_results)
+                results = parse_results(json.loads(content), provider, max_results, site_policy)
+        notice = "搜索摘要，未读取网页全文；请引用返回的链接。" if results else "未找到可用网页；不能声称已核实。"
+        if results and site_policy is not None and site_policy.active and site_policy.mode == "allowlist":
+            notice += "结果已按站点白名单收敛。"
         return {"query": query, "provider": setting[0], "results": results,
                 "searched_at": datetime.now(timezone.utc).isoformat(),
                 "duration_ms": int((time.monotonic() - start) * 1000),
-                "notice": "搜索摘要，未读取网页全文；请引用返回的链接。" if results else "未找到可用网页；不能声称已核实。"}
+                "notice": notice}
     except httpx.HTTPStatusError as exc:
         if exc.response.status_code in (401, 403):
             error = "搜索服务鉴权失败，请管理员检查 API Key。"
@@ -189,7 +196,7 @@ async def search_public_web(query: str, max_results: int = 5):
         return {"query": query, "results": [], "error": "联网搜索失败或超时，请稍后重试；本次未取得可核实的网页结果。"}
 
 
-def make_search_tool(sources=None):
+def make_search_tool(sources=None, site_policy=None):
     cache = {}
     count = 0
     lock = asyncio.Lock()
@@ -203,7 +210,7 @@ def make_search_tool(sources=None):
             if count >= 3:
                 return {"error": "本轮已达到三次联网搜索预算，请根据已有结果回答。", "results": []}
             count += 1
-            result = await search_public_web(query, max_results)
+            result = await search_public_web(query, max_results, site_policy)
             cache[key] = result
             if sources is not None:
                 seen = {s.get("url") for s in sources}
@@ -215,7 +222,13 @@ def make_search_tool(sources=None):
                         seen.add(item["url"])
             return result
 
-    return StructuredTool(name="web_search", description="搜索互联网公开网页，返回标题、链接和摘要。用于公开信息、最新消息、竞品调研，可调整关键词继续查询。只发送公开关键词。",
+    description = "搜索互联网公开网页，返回标题、链接和摘要。用于公开信息、最新消息、竞品调研，可调整关键词继续查询。只发送公开关键词。"
+    if site_policy is not None and site_policy.active:
+        if site_policy.mode == "allowlist":
+            description += f" 结果仅限以下站点：{chr(44).join(site_policy.domains)}；其他站点的内容不在结果中，不要臆测。"
+        else:
+            description += f" 以下站点已被排除：{chr(44).join(site_policy.domains)}。"
+    return StructuredTool(name="web_search", description=description,
                           coroutine=run, args_schema=SearchInput, handle_validation_error="搜索参数无效：关键词需为 1–300 字，结果数量需为 1–5。")
 
 
@@ -243,7 +256,11 @@ async def load_search_tools(agent, db, query="", sources=None):
     record = await db.get(Tool, search_tool_id(agent.workspace_id))
     if not record or record.workspace_id != agent.workspace_id or record.status != "active":
         return []
-    return [make_search_tool(sources)]
+    from cortexa.tools.site_policy import env_policy, parse_policy
+    policy = parse_policy(record.config)
+    if not policy.active:
+        policy = env_policy()
+    return [make_search_tool(sources, policy)]
 
 
 async def invoke_with_tools(model, messages, tools, usage=None, required_tools=None, question_agent=None):

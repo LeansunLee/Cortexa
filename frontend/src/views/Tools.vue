@@ -33,10 +33,67 @@
         </div>
         <div class="card-actions" v-else>
           <span class="builtin-note">内置工具 · 在智能体编辑页管理</span>
+          <button v-if="tool.name === 'web_search'" class="btn btn-ghost btn-sm" @click="openSitePolicy(tool)">
+            <ShieldCheck :size="14" /> 站点收敛
+          </button>
+        </div>
+        <div v-if="tool.name === 'web_search' && sitePolicyFor(tool)" class="policy-line">
+          站点收敛：{{ policyModeLabel(sitePolicyFor(tool).mode) }}
+          <template v-if="sitePolicyFor(tool).domains?.length">
+            · {{ sitePolicyFor(tool).domains.slice(0, 6).join('、') }}
+            <template v-if="sitePolicyFor(tool).domains.length > 6"> 等 {{ sitePolicyFor(tool).domains.length }} 个</template>
+          </template>
         </div>
       </div>
       <div v-if="tool._testResult" :class="['test-result', tool._testResult.ok ? 'success' : 'error']">
         {{ tool._testResult.detail }}<template v-if="tool._testResult.latency_ms != null"> · {{ tool._testResult.latency_ms }}ms</template>
+      </div>
+    </div>
+
+    <!-- 站点收敛弹窗（联网搜索） -->
+    <div v-if="showSitePolicy" class="modal-overlay" @click.self="showSitePolicy = false">
+      <div class="modal modal-wide">
+        <div class="modal-heading">
+          <h3>联网搜索 · 站点收敛</h3>
+          <button type="button" class="modal-close" aria-label="关闭站点收敛弹窗" @click="showSitePolicy = false">×</button>
+        </div>
+        <p class="page-hint">限制联网搜索只返回指定站点的结果，避免低质量站点与不当内容进入模型上下文。本空间内所有 Agent 共享此配置。</p>
+        <div class="form-row">
+          <div class="form-group">
+            <label>收敛模式</label>
+            <select v-model="policy.mode" class="select-field">
+              <option value="unrestricted">不限（默认）</option>
+              <option value="allowlist">白名单 · 只保留指定站点</option>
+              <option value="blocklist">黑名单 · 排除指定站点</option>
+            </select>
+          </div>
+          <div class="form-group">
+            <label>子域匹配</label>
+            <select v-model="policy.include_subdomains" class="select-field">
+              <option :value="true">包含子域（sina.com 匹配 news.sina.com.cn）</option>
+              <option :value="false">仅精确匹配</option>
+            </select>
+          </div>
+        </div>
+        <div class="form-group">
+          <label>域名清单（一行一个，或回车添加）</label>
+          <div class="domain-tags">
+            <span v-for="d in policy.domains" :key="d" class="domain-tag">
+              {{ d }}<button type="button" @click="removeDomain(d)">×</button>
+            </span>
+          </div>
+          <input v-model="domainInput" placeholder="例如 sina.com" @keydown.enter.prevent="addDomain" />
+          <div class="policy-presets">
+            <button type="button" class="btn btn-ghost btn-sm" @click="applyPreset('news')">权威新闻</button>
+            <button type="button" class="btn btn-ghost btn-sm" @click="applyPreset('moto')">摩托车行业</button>
+            <button type="button" class="btn btn-ghost btn-sm" @click="applyPreset('all')">全部预设</button>
+          </div>
+        </div>
+        <div v-if="policyError" class="form-error">{{ policyError }}</div>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-ghost" @click="showSitePolicy = false">取消</button>
+          <button type="button" class="btn btn-primary" :disabled="policySaving" @click="saveSitePolicy">{{ policySaving ? '保存中…' : '保存' }}</button>
+        </div>
       </div>
     </div>
 
@@ -230,7 +287,7 @@
 </template>
 
 <script setup>
-import { Zap, Edit, X, Plug } from 'lucide-vue-next'
+import { Zap, Edit, X, Plug, ShieldCheck } from 'lucide-vue-next'
 import { ref, computed, onMounted } from 'vue'
 import { toolApi } from '../api'
 import LlmContextHint from '../components/LlmContextHint.vue'
@@ -245,6 +302,59 @@ const editingHasSecret = ref(false)
 const formError = ref('')
 const binding = ref(null)
 const bindingAgentIds = ref([])
+
+// ---- 联网搜索：站点收敛 ----
+const PRESETS = {
+  news: ['sina.com', '163.com', 'qq.com', 'cctv.com', 'people.com.cn', 'chinanews.com.cn', 'xinhuanet.com', 'cnr.cn', 'thepaper.cn', 'yicai.com'],
+  moto: ['36kr.com', 'yiche.com', 'd1ev.com', 'gasgoo.com', 'autohome.com.cn', 'bitauto.com', 'xcar.com.cn', 'motorcycle.com.cn']
+}
+const showSitePolicy = ref(false)
+const policySaving = ref(false)
+const policyError = ref('')
+const domainInput = ref('')
+const policy = ref({ mode: 'unrestricted', domains: [], include_subdomains: true })
+const policies = ref({})
+
+const policyModeLabel = (mode) => ({ unrestricted: '不限', allowlist: '白名单', blocklist: '黑名单' }[mode] || '不限')
+const sitePolicyFor = (tool) => policies.value[tool.id] || null
+
+function openSitePolicy(tool) {
+  policyError.value = ''
+  policyToolId.value = tool.id
+  const p = sitePolicyFor(tool) || { mode: 'unrestricted', domains: [], include_subdomains: true }
+  policy.value = { mode: p.mode || 'unrestricted', domains: [...(p.domains || [])], include_subdomains: p.include_subdomains !== false }
+  domainInput.value = ''
+  showSitePolicy.value = true
+}
+function addDomain() {
+  const raw = (domainInput.value || '').trim().toLowerCase().replace(/^https?:\/\//, '').split('/')[0].split(':')[0]
+  if (!raw) return
+  const value = raw.replace(/^\*\./, '').replace(/^www\./, '')
+  if (!policy.value.domains.includes(value)) policy.value.domains.push(value)
+  domainInput.value = ''
+}
+function removeDomain(d) { policy.value.domains = policy.value.domains.filter(x => x !== d) }
+function applyPreset(kind) {
+  const list = kind === 'all' ? [...PRESETS.news, ...PRESETS.moto] : PRESETS[kind]
+  policy.value.domains = [...new Set([...policy.value.domains, ...list])]
+}
+async function saveSitePolicy() {
+  policySaving.value = true
+  policyError.value = ''
+  try {
+    const { data } = await toolApi.updateSitePolicy(policyToolId.value, {
+      mode: policy.value.mode,
+      domains: policy.value.domains,
+      include_subdomains: policy.value.include_subdomains
+    })
+    policies.value = { ...policies.value, [policyToolId.value]: data.site_policy }
+    showSitePolicy.value = false
+    await loadTools()
+  } catch (e) {
+    policyError.value = e?.response?.data?.detail || '保存失败，请重试'
+  } finally { policySaving.value = false }
+}
+const policyToolId = ref('')
 
 const emptyForm = () => ({
   name: '',
@@ -318,7 +428,18 @@ const buildManifest = () => {
 }
 
 const loadTools = async () => {
-  try { const { data } = await toolApi.list(); tools.value = data } catch {}
+  try {
+    const { data } = await toolApi.list()
+    tools.value = data
+    // 读取联网搜索的站点收敛策略（工作空间级）
+    const search = data.find(t => t.name === 'web_search')
+    if (search) {
+      try {
+        const { data: p } = await toolApi.getSitePolicy(search.id)
+        policies.value = { ...policies.value, [search.id]: p.site_policy }
+      } catch { /* 无策略则显示为默认不限 */ }
+    }
+  } catch {}
 }
 
 const loadAgents = async () => {
@@ -469,6 +590,11 @@ onMounted(() => { loadTools(); loadAgents() })
 .mono { font-family: ui-monospace, monospace; }
 .card-actions { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
 .builtin-note { color: var(--text-secondary, #888); font-size: 12px; }
+.policy-line{margin-top:10px;padding:8px 12px;border:1px solid var(--border);border-radius:8px;font-size:12px;color:var(--text-secondary, #888)}
+.domain-tags{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px}
+.domain-tag{display:inline-flex;align-items:center;gap:6px;padding:4px 8px;border-radius:6px;background:var(--surface-2,#f3f4f6);font-size:12px}
+.domain-tag button{border:0;background:none;cursor:pointer;color:inherit;padding:0 2px}
+.policy-presets{display:flex;gap:8px;margin-top:8px;flex-wrap:wrap}
 .type-badge { font-size: 11px; padding: 1px 7px; border-radius: 999px; color: #fff; }
 .provider-http { background: #3b82f6; }
 .provider-mcp { background: #8b5cf6; }

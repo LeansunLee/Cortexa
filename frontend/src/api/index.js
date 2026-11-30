@@ -156,7 +156,9 @@ export const toolApi = {
   status: (id, status) => api.post(`/tools/${id}/status`, { status }),
   bind: (id, agent_ids) => api.post(`/tools/${id}/bind`, { agent_ids }),
   validate: (data) => api.post('/tools/validate', data),
-  agentsLookup: () => api.get('/tools/agents-lookup')
+  agentsLookup: () => api.get('/tools/agents-lookup'),
+  getSitePolicy: (id) => api.get(`/tools/${id}/site-policy`),
+  updateSitePolicy: (id, data) => api.put(`/tools/${id}/site-policy`, data)
 }
 
 // Skill API（技能库）

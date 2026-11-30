@@ -8,7 +8,7 @@
 from __future__ import annotations
 
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -173,6 +173,65 @@ async def update_tool(
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     return ToolOut.of(record)
+
+
+class SitePolicyPayload(BaseModel):
+    """联网搜索的站点收敛策略。mode=allowlist 时 domains 为空会被拒绝。"""
+
+    mode: str = "unrestricted"
+    domains: list[str] = Field(default_factory=list)
+    include_subdomains: bool = True
+
+
+@router.put("/{tool_id}/site-policy")
+async def update_site_policy(
+    tool_id: uuid.UUID,
+    payload: SitePolicyPayload,
+    db: AsyncSession = Depends(get_db),
+    workspace_id: str | None = Depends(get_current_workspace),
+) -> dict[str, Any]:
+    """配置联网搜索的站点收敛策略（工作空间级，所有 Agent 共享）。"""
+    require("tools.manage")
+    ws = await _workspace_or_400(workspace_id)
+    record = await _owned_tool(db, ws, tool_id)
+    from cortexa.tools.site_policy import MODES, parse_policy, policy_to_config
+
+    mode = (payload.mode or "unrestricted").strip().lower()
+    if mode not in MODES:
+        raise HTTPException(status_code=422, detail="站点收敛模式无效")
+    policy = parse_policy(
+        {
+            "site_policy": {
+                "mode": mode,
+                "domains": payload.domains,
+                "include_subdomains": payload.include_subdomains,
+            }
+        }
+    )
+    if mode == "allowlist" and not policy.domains:
+        raise HTTPException(status_code=422, detail="白名单模式下至少需要填写一个域名")
+    config = dict(record.config or {}) if isinstance(record.config, dict) else {}
+    config["site_policy"] = policy_to_config(policy)
+    record.config = config
+    record.updated_at = datetime.now(timezone.utc)
+    await db.commit()
+    await db.refresh(record)
+    return {"id": str(record.id), "site_policy": config["site_policy"]}
+
+
+@router.get("/{tool_id}/site-policy")
+async def get_site_policy(
+    tool_id: uuid.UUID,
+    db: AsyncSession = Depends(get_db),
+    workspace_id: str | None = Depends(get_current_workspace),
+) -> dict[str, Any]:
+    require("tools.manage")
+    ws = await _workspace_or_400(workspace_id)
+    record = await _owned_tool(db, ws, tool_id)
+    from cortexa.tools.site_policy import parse_policy, policy_to_config
+
+    policy = parse_policy(record.config)
+    return {"id": str(record.id), "site_policy": policy_to_config(policy)}
 
 
 @router.delete("/{tool_id}", status_code=204)
