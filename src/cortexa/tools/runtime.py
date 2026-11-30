@@ -246,11 +246,32 @@ def _mentions_business_topic(text: str, business_tools: Sequence[Any]) -> bool:
         return False
     if any(part in text for part in vocab):
         return True
-    # 口语化说法（"单店"对应"门店"）用字符覆盖判定：业务名词中过半字符出现在
-    # 用户输入里即视为命中。词长已限制为 >= 2，避免单字造成误命中。
+    # 口语化说法（"单店"对应"门店"）按公共前缀判定：用户词与业务名词共享足够长的
+    # 连续前缀才算同一主题。不能用字符重叠——"摩托车"与"车型"只共享"车"字，
+    # 字符重叠会把不相关的提问误判成业务查询。
     for part in vocab:
-        chars = set(part)
-        if chars and len(chars & set(text)) / len(chars) >= 0.5:
-            return True
+        for token in re.findall(r"[一-鿿A-Za-z0-9_]{2,}", text):
+            shared = _shared_prefix_len(part, token)
+            # 至少 2 个连续汉字，或整个较短的词被覆盖
+            if shared >= 2 or (shared >= 1 and len(part) <= 2 and shared == len(part)):
+                return True
+        # 口语形式："单店"对应"门店"、"单店统计"对应"门店"。业务名词去掉首字后
+        # 的后缀若出现在用户输入里即命中；单字后缀只在用户输入也以它收尾时命中，
+        # 避免"车店"这类无关组合误判。
+        if len(part) >= 2:
+            suffix = part[1:]
+            if suffix in text and (len(suffix) >= 2 or text.endswith(suffix)):
+                if suffix not in vocab:
+                    return True
     return False
+
+
+def _shared_prefix_len(a: str, b: str) -> int:
+    """两个字符串的最长公共前缀长度（按字符计）。"""
+    n = 0
+    for x, y in zip(a, b):
+        if x != y:
+            break
+        n += 1
+    return n
 

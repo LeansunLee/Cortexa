@@ -178,6 +178,28 @@ def skill_index_text(skills: list[Skill]) -> str:
     return "\n".join(lines)
 
 
+async def skills_covering_tools(agent, db: AsyncSession, tool_ids: set[str]) -> list[Skill]:
+    """返回绑定了该 Agent、且引用了这些工具的技能。
+
+    技能只有在其推荐的工具**确实被该 Agent 绑定**时才能接管该工具的使用规则；
+    否则技能正文提到的工具不可用，接管没有意义。
+    """
+    if not tool_ids:
+        return []
+    bound = [str(value) for value in (getattr(agent, "skill_ids", None) or [])]
+    if not bound:
+        return []
+    result = await db.execute(
+        select(Skill).where(Skill.workspace_id == agent.workspace_id, Skill.status == "active")
+    )
+    wanted = {str(t) for t in tool_ids}
+    return [
+        skill
+        for skill in result.scalars()
+        if str(skill.id) in set(bound) and wanted & {str(v) for v in (skill.tool_ids or [])}
+    ]
+
+
 async def build_skill_index(agent, db: AsyncSession) -> str:
     if not feature_flag("skills_enabled", default=True):
         return ""

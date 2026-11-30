@@ -389,6 +389,10 @@ async def create_message(
                 if _skill_index:
                     system_prompt += "\n\n" + _skill_index
                     data_tools.append(make_load_skill_tool(agent))
+                    from cortexa.tools.web_search import effective_search_rules
+                    _search_rules = await effective_search_rules(agent, db, data_tools)
+                    if _search_rules:
+                        system_prompt += _search_rules
 
                 # Add data capability info to system prompt
                 if cap_list:
@@ -1130,6 +1134,10 @@ async def regenerate_message(
         if _skill_index:
             system_prompt += "\n\n" + _skill_index
             tools.append(make_load_skill_tool(agent))
+            from cortexa.tools.web_search import effective_search_rules
+            _search_rules = await effective_search_rules(agent, db, tools)
+            if _search_rules:
+                system_prompt += _search_rules
         if cap_list:
             capability_text = "\n".join(
                 f"- {item['capability'].name}"
@@ -2069,6 +2077,10 @@ async def create_message_stream(
                 if _skill_index:
                     system_prompt += "\n\n" + _skill_index
                     data_tools.append(make_load_skill_tool(agent))
+                    from cortexa.tools.web_search import effective_search_rules
+                    _search_rules = await effective_search_rules(agent, db, data_tools)
+                    if _search_rules:
+                        system_prompt += _search_rules
                 # Describe already-loaded tools. Matching is shadow-only: preserve the
                 # full legacy tool list and its existing schema, binding and permissions.
                 capability_by_tool = {f"query_{item['capability'].id.hex}": item["capability"] for item in cap_list}
