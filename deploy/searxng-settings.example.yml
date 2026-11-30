@@ -18,7 +18,7 @@ server:
   public_instance: false
 
 search:
-  safe_search: 0
+  safe_search: 2
   default_lang: zh-CN
   autocomplete: ""
   formats:

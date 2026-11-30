@@ -89,6 +89,20 @@ def search_status():
             "message": "搜索服务已配置" if configured else "搜索服务尚未配置，请联系管理员配置后使用。"}
 
 
+# 搜索结果里混入的不良站点会触发上游模型的内容审核（实测小米 mimo 会整条拒答），
+# 也会污染引用质量。默认按关键词丢弃，可用 WEB_SEARCH_BLOCKLIST 追加（逗号分隔）。
+_BLOCK_TERMS = (
+    "微密圈", "美女博主", "福利视频", "福利姬", "约炮", "情色", "色情", "成人视频",
+    "写真集", "岛遇", "秘语空间", "porn", "nsfw", "escort",
+)
+
+
+def _blocklist():
+    extra = [t.strip() for t in (os.getenv("WEB_SEARCH_BLOCKLIST") or "").split(",") if t.strip()]
+    terms = [*_BLOCK_TERMS, *extra]
+    return re.compile("|".join(re.escape(t) for t in terms), re.IGNORECASE)
+
+
 def parse_results(payload: dict, provider: str, max_results: int):
     if not isinstance(payload, dict):
         raise ValueError("无效响应")
@@ -104,6 +118,7 @@ def parse_results(payload: dict, provider: str, max_results: int):
         items = payload.get("organic")
     if not isinstance(items, list):
         raise ValueError("无效搜索结果")
+    blocked = _blocklist()
     results, seen = [], set()
     for item in items:
         if not isinstance(item, dict):
@@ -116,9 +131,12 @@ def parse_results(payload: dict, provider: str, max_results: int):
         title = BeautifulSoup(str(item.get("title") or item.get("name") or ""), "html.parser").get_text(" ", strip=True)[:200]
         if not title:
             continue
-        seen.add(url)
         snippet = item.get("summary") or item.get("content") or item.get("snippet") or ""
-        results.append({"title": title, "url": url, "snippet": BeautifulSoup(str(snippet), "html.parser").get_text(" ", strip=True)[:700]})
+        snippet = BeautifulSoup(str(snippet), "html.parser").get_text(" ", strip=True)[:700]
+        if blocked.search(f"{title} {snippet} {url}"):
+            continue
+        seen.add(url)
+        results.append({"title": title, "url": url, "snippet": snippet})
         if len(results) >= max_results:
             break
     return results
