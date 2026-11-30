@@ -30,7 +30,7 @@ from .access import actor_required, current_actor, require, raw
 from .catalog import PERMISSIONS, SPACE, SYSTEM
 from .passwords import hash_password, verify_password, token_digest
 from .http import COOKIE
-from .directory import ensure_provider_membership, list_sync_runs, sync_provider
+from .directory import ensure_provider_membership, list_sync_runs, sync_departments, sync_provider
 from .debug_preferences import debug_enabled, set_debug_enabled
 
 router = APIRouter(tags=["identity"])
@@ -746,6 +746,18 @@ async def identity_provider_sync_runs(provider_id: uuid.UUID, db: AsyncSession =
     if provider is None:
         raise HTTPException(404, "身份源不存在")
     return await list_sync_runs(db, provider)
+
+
+@router.post("/admin/identity-providers/{provider_id}/sync-departments")
+async def sync_identity_provider_departments(
+    provider_id: uuid.UUID, payload: ProviderSyncRequest, db: AsyncSession = Depends(get_db)
+):
+    """从身份源同步部门到接入空间（只建/改名/挂成员归属，不停用不删除）。"""
+    require("identity.manage")
+    provider = await db.get(IdentityProvider, provider_id)
+    if provider is None:
+        raise HTTPException(404, "身份源不存在")
+    return await sync_departments(db, provider, dry_run=payload.dry_run, actor_id=actor_required().user_id)
 
 
 class DmsExchange(BaseModel):

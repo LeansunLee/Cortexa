@@ -68,6 +68,33 @@ class DmsDirectoryAdapter:
                 await asyncio.sleep(interval)
         return accounts
 
+    async def list_departments(self, config: dict, scope):
+        from .base import DirectoryDepartment
+
+        if not dms_configured():
+            raise ValueError("DMS 单点登录未配置，无法同步")
+        base, key, secret = dms_settings()
+        payload = await self._call(base, key, secret, "getDepartmentList", {"page": 1, "size": 200})
+        rows = payload.get("list") or []
+        departments: list[DirectoryDepartment] = []
+        for row in rows:
+            # 只同步平台部门；经销商/门店的部门由 distributor_id/store_id 圈定
+            if row.get("distributor_id") or row.get("store_id"):
+                continue
+            subject = str(row.get("id") or "").strip()
+            name = str(row.get("name") or "").strip()
+            if not subject or not name:
+                continue
+            departments.append(
+                DirectoryDepartment(
+                    subject=subject,
+                    name=name,
+                    code=str(row.get("code") or "").strip() or None,
+                    attributes={"type": row.get("type")} if row.get("type") is not None else {},
+                )
+            )
+        return departments
+
     async def _call(self, base: str, key: str, secret: str, subm: str, params: dict) -> dict:
         nonce = "".join(secrets.choice(_NONCE_ALPHABET) for _ in range(16))
         timestamp = str(int(time.time()))

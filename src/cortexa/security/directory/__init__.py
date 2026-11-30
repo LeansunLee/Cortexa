@@ -5,6 +5,7 @@
 
 from .base import (
     DirectoryAccount,
+    DirectoryDepartment,
     DirectoryScope,
     get_adapter,
     register_adapter,
@@ -15,6 +16,7 @@ from .sync import (
     ensure_provider_membership,
     list_sync_runs,
     resolve_workspace_binding,
+    sync_departments,
     sync_provider,
 )
 
@@ -22,12 +24,14 @@ register_adapter(DmsDirectoryAdapter())
 
 __all__ = [
     "DirectoryAccount",
+    "DirectoryDepartment",
     "DirectoryScope",
     "get_adapter",
     "register_adapter",
     "registered_codes",
     "ensure_provider_membership",
     "resolve_workspace_binding",
+    "sync_departments",
     "sync_provider",
     "list_sync_runs",
 ]

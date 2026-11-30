@@ -34,11 +34,25 @@ class DirectoryScope:
         return self.values.get(key, default)
 
 
+@dataclass
+class DirectoryDepartment:
+    """统一后的目录部门。subject 是三方系统里的部门 ID。"""
+
+    subject: str
+    name: str
+    code: str | None = None
+    attributes: dict = field(default_factory=dict)
+
+
 class DirectoryAdapter(Protocol):
     code: str
 
     async def list_accounts(self, config: dict, scope: DirectoryScope) -> list[DirectoryAccount]:
         """拉取范围内的全部账号（包含内部分页与限速）。"""
+        ...
+
+    async def list_departments(self, config: dict, scope: DirectoryScope) -> list[DirectoryDepartment]:
+        """拉取部门目录；不支持的组织型身份源可返回空列表。"""
         ...
 
 
