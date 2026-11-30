@@ -460,7 +460,8 @@ import { APP_BASE } from '../basePath'
 import { highlightKeyContent } from '../utils/chatHighlights'
 import { inlineFormat, applyCitationMarkers, renderCitationMarkers } from '../utils/messageFormatting'
 import { Bot, MessageSquare, Send, Copy, Link, RefreshCw, Pencil, MoreHorizontal, Trash2, Clock, Cpu, Search, BookOpen, Database, ChevronDown, AlertCircle, Check, Brain, CheckCircle, FileText, Loader, Paperclip, Image, X, Bug, Globe, FolderOpen, Download, PanelRightOpen, ClipboardList, Plus } from 'lucide-vue-next'
-import DocumentPreview from '../components/knowledge/DocumentPreview.vue'
+// 文档预览体积较大（~600KB），仅在点击引用时按需加载
+const DocumentPreview = defineAsyncComponent(() => import('../components/knowledge/DocumentPreview.vue'))
 import AgentMentionPopover from '../components/AgentMentionPopover.vue'
 import AgentCollaborationCard from '../components/AgentCollaborationCard.vue'
 import CollaborationComposer from '../components/CollaborationComposer.vue'
@@ -473,7 +474,7 @@ import UserQuestionCard from '../components/UserQuestionCard.vue'
 import RuntimeTimeline from '../components/RuntimeTimeline.vue'
 import AddMenu from '../components/AddMenu.vue'
 import { stepOutcome, appendStatusStep } from '../utils/statusSteps'
-import { ref, computed, nextTick, onMounted, onBeforeUnmount, watch } from 'vue'
+import { ref, computed, nextTick, onMounted, onBeforeUnmount, watch, defineAsyncComponent } from 'vue'
 import WorkCandidates from '../components/WorkCandidates.vue'
 import { useRoute } from 'vue-router'
 const route = useRoute()

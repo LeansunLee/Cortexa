@@ -268,6 +268,13 @@ window.__showToast = showToast
 
 onMounted(() => {
   if (auth.user && !auth.user.must_change_password) loadWorkspaces()
+  // 对话是主入口：空闲时预取它的 chunk，避免首次点击导航时等待下载。
+  // 不依赖 auth.user（挂载时认证可能还没回来），只需避开登录/SSO 裸页。
+  if (!['/login', '/change-password', '/dms-sso', '/chat'].includes(route.path)) {
+    const warm = () => import('./views/Chat.vue').catch(() => {})
+    if ('requestIdleCallback' in window) window.requestIdleCallback(warm, { timeout: 3000 })
+    else setTimeout(warm, 1200)
+  }
   applyTheme(readTheme())
   window.addEventListener('workspace-changed', async () => {
     setWorkspace(localStorage.getItem('currentWorkspace') || '')
