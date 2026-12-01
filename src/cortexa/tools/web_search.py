@@ -15,6 +15,14 @@ from bs4 import BeautifulSoup
 from langchain_core.tools import StructuredTool
 from pydantic import BaseModel, Field, ConfigDict
 
+from cortexa.tools.temporal import (
+    age_days,
+    enhance_query,
+    fetch_published_dates,
+    is_recency_query,
+    sort_by_recency,
+)
+
 
 SEARCH_SAFETY_RULES = """\n## 联网搜索（安全约束）
 搜索关键词只包含本轮需要的公开主题，不得发送内部资料、凭证、个人信息或整段对话。
@@ -23,7 +31,10 @@ SEARCH_SAFETY_RULES = """\n## 联网搜索（安全约束）
 
 SEARCH_USAGE_RULES = """\n## 联网搜索（使用规则）
 需要公开信息、最新消息或用户要求联网时，使用 web_search，并可根据结果调整关键词。
-每轮最多三次不同搜索，每次最多五条结果。"""
+每轮最多三次不同搜索，每次最多五条结果。
+当用户问的是"最近/最新/新闻"等时效性内容时，注意结果里的 recency 字段：dated 表示
+已核实发布时间（见 published_at），undated 表示无法核实、可能是旧内容。回答时必须
+区分两者，不得把 undated 的内容当作近期事实；时效类问题无法满足时直接说明。"""
 
 SEARCH_RULES = SEARCH_SAFETY_RULES + SEARCH_USAGE_RULES
 
@@ -97,7 +108,17 @@ def search_status():
 # 也会污染引用质量。默认按关键词丢弃，可用 WEB_SEARCH_BLOCKLIST 追加（逗号分隔）。
 _BLOCK_TERMS = (
     "微密圈", "美女博主", "福利视频", "福利姬", "约炮", "情色", "色情", "成人视频",
-    "写真集", "岛遇", "秘语空间", "porn", "nsfw", "escort",
+    "写真集", "岛遇", "秘语空间",
+    # 多语言：这类站点常混用非中文标题，关键词覆盖不全
+    "porn", "nsfw", "escort", "hentai", "javhd", "milf", "onlyfans", "fansly",
+    "camgirl", "camgirl", "sexvideo", "xxxvideo", "xvideos", "pornhub",
+    "xnxx", "xhamster", "redtube", "youporn", "spankbang",
+)
+
+# 结构性特征：成人站点常靠域名或路径特征暴露，关键词覆盖不全时用这层兜底
+_BLOCK_URL_PATTERNS = (
+    r"://[^/]*(porn|sex|xxx|hentai|nude|naked|escort|camgirl|onlyfans)[^/]*/",
+    r"/(porn|sexvideo|xxxvideo|hentai|escort|camgirl)/",
 )
 
 
@@ -105,6 +126,11 @@ def _blocklist():
     extra = [t.strip() for t in (os.getenv("WEB_SEARCH_BLOCKLIST") or "").split(",") if t.strip()]
     terms = [*_BLOCK_TERMS, *extra]
     return re.compile("|".join(re.escape(t) for t in terms), re.IGNORECASE)
+
+
+def _blocked_url(url: str) -> bool:
+    """按 URL 结构识别成人站点（关键词抓不到的兜底）。"""
+    return any(re.search(pattern, url or "", re.I) for pattern in _BLOCK_URL_PATTERNS)
 
 
 def parse_results(payload: dict, provider: str, max_results: int, site_policy=None):
@@ -137,7 +163,7 @@ def parse_results(payload: dict, provider: str, max_results: int, site_policy=No
             continue
         snippet = item.get("summary") or item.get("content") or item.get("snippet") or ""
         snippet = BeautifulSoup(str(snippet), "html.parser").get_text(" ", strip=True)[:700]
-        if blocked.search(f"{title} {snippet} {url}"):
+        if blocked.search(f"{title} {snippet} {url}") or _blocked_url(url):
             continue
         if site_policy is not None and not site_policy.allows(url):
             continue
@@ -153,21 +179,24 @@ async def search_public_web(query: str, max_results: int = 5, site_policy=None):
     provider, setting, key = search_config()
     if not setting or (provider != "searxng" and not key):
         return {"query": query, "results": [], "error": "联网搜索尚未配置有效服务或 API Key，请联系管理员；本次未发起联网搜索。"}
+    # A：时效类提问在检索词里追加当前年月，提升近期内容的召回
+    recency = is_recency_query(query)
+    search_query, enhanced = enhance_query(query)
     headers = {"Content-Type": "application/json"}
     if provider == "searxng":
         # 站点收敛会在结果级过滤，多取一些原始结果，过滤后仍能凑满条数
         fetch_size = max_results if site_policy is None or not site_policy.active else max(max_results * 4, 20)
-        body = {"q": query, "format": "json", "language": "zh-CN", "categories": "general", "count": fetch_size}
+        body = {"q": search_query, "format": "json", "language": "zh-CN", "categories": "general", "count": fetch_size}
         headers["X-Real-IP"] = "127.0.0.1"
     elif provider == "bocha":
         headers["Authorization"] = f"Bearer {key}"
-        body = {"query": query, "summary": True, "count": max_results}
+        body = {"query": search_query, "summary": True, "count": max_results}
     elif provider == "tavily":
-        body = {"api_key": key, "query": query, "max_results": max_results, "search_depth": "basic",
+        body = {"api_key": key, "query": search_query, "max_results": max_results, "search_depth": "basic",
                 "include_answer": False, "include_raw_content": False}
     else:
         headers["X-API-KEY"] = key
-        body = {"q": query, "num": max_results}
+        body = {"q": search_query, "num": max_results}
     try:
         async with asyncio.timeout(20):
             async with httpx.AsyncClient(timeout=15, follow_redirects=False) as client:
@@ -181,9 +210,35 @@ async def search_public_web(query: str, max_results: int = 5, site_policy=None):
                         if len(content) > 1_000_000:
                             raise ValueError("搜索响应过大")
                 results = parse_results(json.loads(content), provider, max_results, site_policy)
+                # B：抓取页面发布时间，用于排序与标注时效
+                published: dict = {}
+                if recency and results:
+                    try:
+                        published = await fetch_published_dates([r["url"] for r in results])
+                    except Exception:
+                        published = {}
+                    if published:
+                        results = sort_by_recency(results, published)
+                for item in results:
+                    date = published.get(item.get("url", ""))
+                    if date:
+                        item["published_at"] = date.isoformat()
+                        item["age_days"] = age_days(date)
+                        item["recency"] = "dated"
+                    else:
+                        item["recency"] = "undated"
         notice = "搜索摘要，未读取网页全文；请引用返回的链接。" if results else "未找到可用网页；不能声称已核实。"
         if results and site_policy is not None and site_policy.active and site_policy.mode == "allowlist":
             notice += "结果已按站点白名单收敛。"
+        if results and recency:
+            dated = [r for r in results if r.get("recency") == "dated"]
+            if dated:
+                notice += (
+                    f"时效：已核实发布时间的 {len(dated)}/{len(results)} 条，"
+                    "其余未标注日期（可能是旧内容），回答时须区分。"
+                )
+            else:
+                notice += "时效：无法核实任何结果的发布时间，内容可能是旧资料，回答时须说明这一点。"
         return {"query": query, "provider": setting[0], "results": results,
                 "searched_at": datetime.now(timezone.utc).isoformat(),
                 "duration_ms": int((time.monotonic() - start) * 1000),
