@@ -106,7 +106,7 @@ def test_binding_workspace_status_proxy_and_user_prohibition():
         assert await web.load_search_tools(agent, db) == []
         db.get.assert_not_called()
         agent.tool_ids = [str(web.search_tool_id(workspace))]
-        db.get.return_value = SimpleNamespace(workspace_id=workspace, status='active')
+        db.get.return_value = SimpleNamespace(workspace_id=workspace, status='active', config={})
         assert len(await web.load_search_tools(agent, db, '最新新闻')) == 1
         assert await web.load_search_tools(agent, db, '不要联网，整理内部资料') == []
         agent.agent_type = 'proxy'
@@ -114,7 +114,7 @@ def test_binding_workspace_status_proxy_and_user_prohibition():
         agent.agent_type = 'llm'
         db.get.return_value.status = 'inactive'
         assert await web.load_search_tools(agent, db) == []
-        db.get.return_value = SimpleNamespace(workspace_id=uuid.uuid4(), status='active')
+        db.get.return_value = SimpleNamespace(workspace_id=uuid.uuid4(), status='active', config={})
         assert await web.load_search_tools(agent, db) == []
     asyncio.run(scenario())
 
@@ -259,3 +259,85 @@ def test_searxng_invalid_server_config_fails_closed(monkeypatch):
     for endpoint in ['file:///etc/passwd', 'http://user:password@localhost', 'http://localhost/?token=secret']:
         monkeypatch.setenv('SEARXNG_URL', endpoint)
         assert not web.search_status()['configured']
+
+
+BOCHA_NEWS_PAYLOAD = {'code': 200, 'data': {'webPages': {'value': [
+    {'name': '新闻A', 'url': 'https://a.example.com/n', 'summary': '摘要A', 'datePublished': '2026-11-30T08:00:00+08:00'},
+    {'name': '新闻B', 'url': 'https://b.example.com/n', 'summary': '摘要B'},
+]}}}
+
+
+def _bocha_transport(monkeypatch, handler):
+    monkeypatch.setenv('WEB_SEARCH_PROVIDER', 'bocha')
+    monkeypatch.setenv('BOCHA_API_KEY', 'test-secret')
+    monkeypatch.delenv('SEARXNG_URL', raising=False)
+    original = httpx.AsyncClient
+    monkeypatch.setattr(web.httpx, 'AsyncClient', lambda **kw: original(**kw, transport=httpx.MockTransport(handler)))
+
+
+def test_bocha_recency_sends_freshness_and_uses_provider_dates(monkeypatch):
+    import json
+    bodies = []
+    def handler(request):
+        bodies.append(json.loads(request.content))
+        return httpx.Response(200, json=BOCHA_NEWS_PAYLOAD)
+    _bocha_transport(monkeypatch, handler)
+    fetch = AsyncMock(return_value={})
+    monkeypatch.setattr(web, 'fetch_published_dates', fetch)
+    result = asyncio.run(web.search_public_web('摩托车行业新闻'))
+    assert bodies[0]['query'].startswith('摩托车行业新闻')
+    assert bodies[0]['freshness'] == 'oneMonth'
+    by_url = {r['url']: r for r in result['results']}
+    assert by_url['https://a.example.com/n']['recency'] == 'dated'
+    assert by_url['https://b.example.com/n']['recency'] == 'undated'
+    # 服务端给了日期的条目不再抓页面，只抓缺日期的
+    fetch.assert_awaited_once_with(['https://b.example.com/n'])
+
+
+def test_bocha_empty_today_result_retries_without_freshness(monkeypatch):
+    import json
+    seen = []
+    def handler(request):
+        body = json.loads(request.content)
+        seen.append('freshness' in body)
+        if body.get('freshness'):
+            return httpx.Response(200, json={'code': 200, 'data': {'webPages': {'value': []}}})
+        return httpx.Response(200, json=BOCHA_NEWS_PAYLOAD)
+    _bocha_transport(monkeypatch, handler)
+    monkeypatch.setattr(web, 'fetch_published_dates', AsyncMock(return_value={}))
+    result = asyncio.run(web.search_public_web('今日摩托车新闻'))
+    assert seen == [True, False]
+    # a 有发布时间，排序后在前
+    assert result['results'][0]['url'] == 'https://a.example.com/n'
+    assert 'error' not in result
+
+
+def test_bocha_quota_error_falls_back_to_searxng(monkeypatch):
+    monkeypatch.setenv('WEB_SEARCH_PROVIDER', 'bocha')
+    monkeypatch.setenv('BOCHA_API_KEY', 'test-secret')
+    monkeypatch.setenv('SEARXNG_URL', 'http://127.0.0.1:8888')
+    def handler(request):
+        if 'bochaai' in str(request.url):
+            return httpx.Response(429, json={'error': 'quota'})
+        return httpx.Response(200, json={'results': [{'title': '兜底结果', 'url': 'https://s.example.com', 'content': '摘要'}]})
+    original = httpx.AsyncClient
+    monkeypatch.setattr(web.httpx, 'AsyncClient', lambda **kw: original(**kw, transport=httpx.MockTransport(handler)))
+    result = asyncio.run(web.search_public_web('公开主题'))
+    assert result['provider'] == 'SearXNG（自建）'
+    assert result['results'][0]['url'] == 'https://s.example.com'
+    assert '兜底' in result['notice']
+
+
+def test_bocha_auth_error_surfaces_without_fallback(monkeypatch):
+    monkeypatch.setenv('WEB_SEARCH_PROVIDER', 'bocha')
+    monkeypatch.setenv('BOCHA_API_KEY', 'test-secret')
+    monkeypatch.setenv('SEARXNG_URL', 'http://127.0.0.1:8888')
+    def handler(request):
+        if 'bochaai' in str(request.url):
+            return httpx.Response(401, json={'error': 'bad key'})
+        return httpx.Response(200, json={'results': [{'title': '不该出现', 'url': 'https://s.example.com', 'content': 'x'}]})
+    original = httpx.AsyncClient
+    monkeypatch.setattr(web.httpx, 'AsyncClient', lambda **kw: original(**kw, transport=httpx.MockTransport(handler)))
+    result = asyncio.run(web.search_public_web('公开主题'))
+    assert '鉴权失败' in result['error']
+    assert result['results'] == []

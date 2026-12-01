@@ -113,6 +113,11 @@ def _parse_date(raw: str) -> datetime | None:
     return None
 
 
+def parse_date(raw: str) -> datetime | None:
+    """解析搜索服务返回的发布时间字符串（如博查 datePublished）。"""
+    return _parse_date(raw or "")
+
+
 def extract_published_date(html: str) -> datetime | None:
     """从页面 HTML 中提取发布时间。"""
     if not html:

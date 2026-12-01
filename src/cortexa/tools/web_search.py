@@ -20,6 +20,7 @@ from cortexa.tools.temporal import (
     enhance_query,
     fetch_published_dates,
     is_recency_query,
+    parse_date,
     sort_by_recency,
 )
 
@@ -32,9 +33,10 @@ SEARCH_SAFETY_RULES = """\n## 联网搜索（安全约束）
 SEARCH_USAGE_RULES = """\n## 联网搜索（使用规则）
 需要公开信息、最新消息或用户要求联网时，使用 web_search，并可根据结果调整关键词。
 每轮最多三次不同搜索，每次最多五条结果。
-当用户问的是"最近/最新/新闻"等时效性内容时，注意结果里的 recency 字段：dated 表示
-已核实发布时间（见 published_at），undated 表示无法核实、可能是旧内容。回答时必须
-区分两者，不得把 undated 的内容当作近期事实；时效类问题无法满足时直接说明。"""
+当用户问的是"最近/最新/新闻"等时效性内容时，时效类检索的结果会带 recency 字段
+（普通检索不带）：dated 表示已核实发布时间（见 published_at），undated 表示无法
+核实、可能是旧内容。回答时必须区分两者，不得把 undated 的内容当作近期事实；
+时效类问题无法满足时直接说明。"""
 
 SEARCH_RULES = SEARCH_SAFETY_RULES + SEARCH_USAGE_RULES
 
@@ -133,7 +135,9 @@ def _blocked_url(url: str) -> bool:
     return any(re.search(pattern, url or "", re.I) for pattern in _BLOCK_URL_PATTERNS)
 
 
-def parse_results(payload: dict, provider: str, max_results: int, site_policy=None):
+def parse_results(payload: dict, provider: str, max_results: int, site_policy=None, dates: dict | None = None):
+    """解析结果。dates 若传入，会收集服务端自报的发布时间（url→datetime），
+    供上层省去逐页抓取。"""
     if not isinstance(payload, dict):
         raise ValueError("无效响应")
     if provider == "bocha":
@@ -169,28 +173,58 @@ def parse_results(payload: dict, provider: str, max_results: int, site_policy=No
             continue
         seen.add(url)
         results.append({"title": title, "url": url, "snippet": snippet})
+        if dates is not None and provider == "bocha":
+            published = parse_date(str(item.get("datePublished") or ""))
+            if published:
+                dates[url] = published
         if len(results) >= max_results:
             break
     return results
 
 
-async def search_public_web(query: str, max_results: int = 5, site_policy=None):
+def _bocha_freshness(query: str) -> str:
+    """时效类提问 → 博查 freshness 参数档位。"""
+    if re.search(r"今天|今日|今晨|今晚|昨天|昨日|前天|刚刚", query or ""):
+        return "oneDay"
+    if re.search(r"本周|这周|一周内|最近一周|这几天|近几天", query or ""):
+        return "oneWeek"
+    return "oneMonth"
+
+
+async def _stream_results(client, method, url, headers, request_options, provider, max_results, site_policy, dates):
+    """Fixed allowlisted provider endpoint; model input never selects a host."""
+    async with client.stream(method, url, headers=headers, **request_options) as response:
+        response.raise_for_status()
+        content = bytearray()
+        async for chunk in response.aiter_bytes():
+            content.extend(chunk)
+            if len(content) > 1_000_000:
+                raise ValueError("搜索响应过大")
+    return parse_results(json.loads(content), provider, max_results, site_policy, dates)
+
+
+async def _attempt(provider, setting, key, query, search_query, recency, max_results, site_policy):
+    """一次检索尝试。返回 (结果, 是否允许回落到备用通道)。"""
     start = time.monotonic()
-    provider, setting, key = search_config()
-    if not setting or (provider != "searxng" and not key):
-        return {"query": query, "results": [], "error": "联网搜索尚未配置有效服务或 API Key，请联系管理员；本次未发起联网搜索。"}
-    # A：时效类提问在检索词里追加当前年月，提升近期内容的召回
-    recency = is_recency_query(query)
-    search_query, enhanced = enhance_query(query)
     headers = {"Content-Type": "application/json"}
+    narrowed = site_policy is not None and site_policy.active
     if provider == "searxng":
         # 站点收敛会在结果级过滤，多取一些原始结果，过滤后仍能凑满条数
-        fetch_size = max_results if site_policy is None or not site_policy.active else max(max_results * 4, 20)
+        fetch_size = max_results if not narrowed else max(max_results * 4, 20)
         body = {"q": search_query, "format": "json", "language": "zh-CN", "categories": "general", "count": fetch_size}
         headers["X-Real-IP"] = "127.0.0.1"
     elif provider == "bocha":
         headers["Authorization"] = f"Bearer {key}"
-        body = {"query": search_query, "summary": True, "count": max_results}
+        fetch_size = max_results if not narrowed else min(50, max(max_results * 4, 20))
+        # 文档参数表用 queryString、官方示例用 query，两个字段都传以兼容两种口径
+        body = {"query": search_query, "queryString": search_query, "summary": True, "count": fetch_size}
+        if recency:
+            body["freshness"] = _bocha_freshness(query)
+        if narrowed:
+            # 博查原生支持域名圈定/排除，比结果级事后过滤少浪费条数
+            joined = "|".join(site_policy.domains[:100])
+            if joined:
+                body["include" if site_policy.mode == "allowlist" else "exclude"] = joined
     elif provider == "tavily":
         body = {"api_key": key, "query": search_query, "max_results": max_results, "search_depth": "basic",
                 "include_answer": False, "include_raw_content": False}
@@ -200,35 +234,37 @@ async def search_public_web(query: str, max_results: int = 5, site_policy=None):
     try:
         async with asyncio.timeout(20):
             async with httpx.AsyncClient(timeout=15, follow_redirects=False) as client:
-                # Fixed allowlisted provider endpoint; model input never selects a host.
+                method = "GET" if provider == "searxng" else "POST"
                 request_options = {"params": body} if provider == "searxng" else {"json": body}
-                async with client.stream("GET" if provider == "searxng" else "POST", setting[2], headers=headers, **request_options) as response:
-                    response.raise_for_status()
-                    content = bytearray()
-                    async for chunk in response.aiter_bytes():
-                        content.extend(chunk)
-                        if len(content) > 1_000_000:
-                            raise ValueError("搜索响应过大")
-                results = parse_results(json.loads(content), provider, max_results, site_policy)
-                # B：抓取页面发布时间，用于排序与标注时效
-                published: dict = {}
+                dates: dict = {}
+                results = await _stream_results(client, method, setting[2], headers, request_options, provider, max_results, site_policy, dates)
+                # 收紧时间范围后可能一无所获：去掉 freshness 再试一次
+                if provider == "bocha" and not results and "freshness" in body:
+                    dates = {}
+                    relaxed = {k: v for k, v in body.items() if k != "freshness"}
+                    results = await _stream_results(client, method, setting[2], headers, {"json": relaxed}, provider, max_results, site_policy, dates)
+                # B：优先采用搜索服务返回的发布时间，缺日期的条目才逐页抓取
+                published: dict = dict(dates)
                 if recency and results:
-                    try:
-                        published = await fetch_published_dates([r["url"] for r in results])
-                    except Exception:
-                        published = {}
+                    undated = [r["url"] for r in results if r["url"] not in published]
+                    if undated:
+                        try:
+                            published.update(await fetch_published_dates(undated))
+                        except Exception:
+                            pass
                     if published:
                         results = sort_by_recency(results, published)
-                for item in results:
-                    date = published.get(item.get("url", ""))
-                    if date:
-                        item["published_at"] = date.isoformat()
-                        item["age_days"] = age_days(date)
-                        item["recency"] = "dated"
-                    else:
-                        item["recency"] = "undated"
+                if recency:
+                    for item in results:
+                        date = published.get(item.get("url", ""))
+                        if date:
+                            item["published_at"] = date.isoformat()
+                            item["age_days"] = age_days(date)
+                            item["recency"] = "dated"
+                        else:
+                            item["recency"] = "undated"
         notice = "搜索摘要，未读取网页全文；请引用返回的链接。" if results else "未找到可用网页；不能声称已核实。"
-        if results and site_policy is not None and site_policy.active and site_policy.mode == "allowlist":
+        if results and narrowed and site_policy.mode == "allowlist":
             notice += "结果已按站点白名单收敛。"
         if results and recency:
             dated = [r for r in results if r.get("recency") == "dated"]
@@ -242,17 +278,37 @@ async def search_public_web(query: str, max_results: int = 5, site_policy=None):
         return {"query": query, "provider": setting[0], "results": results,
                 "searched_at": datetime.now(timezone.utc).isoformat(),
                 "duration_ms": int((time.monotonic() - start) * 1000),
-                "notice": notice}
+                "notice": notice}, False
     except httpx.HTTPStatusError as exc:
         if exc.response.status_code in (401, 403):
-            error = "搜索服务鉴权失败，请管理员检查 API Key。"
+            # 鉴权失败是配置问题而不是服务故障，兜底通道帮不上，直接报告管理员
+            return {"query": query, "results": [], "error": "搜索服务鉴权失败，请管理员检查 API Key。"}, False
         elif exc.response.status_code in (402, 429):
             error = "搜索服务额度不足或请求限流，请稍后重试或检查账户额度。"
         else:
             error = "搜索服务暂时不可用，请稍后重试。"
-        return {"query": query, "results": [], "error": error}
+        return {"query": query, "results": [], "error": error}, True
     except (httpx.HTTPError, TimeoutError, ValueError, UnicodeError, TypeError, AttributeError):
-        return {"query": query, "results": [], "error": "联网搜索失败或超时，请稍后重试；本次未取得可核实的网页结果。"}
+        return {"query": query, "results": [], "error": "联网搜索失败或超时，请稍后重试；本次未取得可核实的网页结果。"}, True
+
+
+async def search_public_web(query: str, max_results: int = 5, site_policy=None):
+    provider, setting, key = search_config()
+    if not setting or (provider != "searxng" and not key):
+        return {"query": query, "results": [], "error": "联网搜索尚未配置有效服务或 API Key，请联系管理员配置后使用；本次未发起联网搜索。"}
+    # A：时效类提问在检索词里追加当前年月，提升近期内容的召回
+    recency = is_recency_query(query)
+    search_query, enhanced = enhance_query(query)
+    result, can_fallback = await _attempt(provider, setting, key, query, search_query, recency, max_results, site_policy)
+    # 付费主通道故障（额度/限流/网络）时回落自建 SearXNG，保住基本搜索能力
+    if can_fallback and provider != "searxng":
+        fallback = _normalized_provider_setting("searxng")
+        if fallback:
+            fb_result, _ = await _attempt("searxng", fallback, "", query, search_query, recency, max_results, site_policy)
+            if not fb_result.get("error"):
+                fb_result["notice"] = (fb_result.get("notice") or "") + "主搜索服务暂不可用，已改用自建 SearXNG 兜底通道，结果时效性可能受限。"
+                return fb_result
+    return result
 
 
 async def effective_search_rules(agent, db, tools) -> str:
