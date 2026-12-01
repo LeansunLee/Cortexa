@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import json
 import uuid
 from datetime import datetime, timezone
 from typing import Any
@@ -232,6 +233,124 @@ async def get_site_policy(
 
     policy = parse_policy(record.config)
     return {"id": str(record.id), "site_policy": policy_to_config(policy)}
+
+
+class SearchConfigPayload(BaseModel):
+    """联网搜索服务配置。provider 空串=跟随环境变量；
+    Key 字段 null=不修改、空串=清除、非空=覆盖。"""
+
+    provider: str = ""
+    bocha_api_key: str | None = None
+    tavily_api_key: str | None = None
+
+
+class SearchTestPayload(BaseModel):
+    query: str = Field(default="摩托车行业最新新闻", min_length=1, max_length=100)
+
+
+def _search_tool_guard(record) -> None:
+    if record.provider_type != "builtin" or record.name != "web_search":
+        raise HTTPException(status_code=400, detail="搜索服务配置仅支持内置 web_search 工具")
+
+
+def _decrypted_keys(record) -> dict[str, str]:
+    """读取加密存放的搜索 API Key（仅服务端内部使用，绝不出响应）。"""
+    if not record.auth_secret_enc:
+        return {}
+    from cortexa.db.encryption import decrypt_value
+    try:
+        loaded = json.loads(decrypt_value(record.auth_secret_enc))
+    except Exception:
+        return {}
+    if not isinstance(loaded, dict):
+        return {}
+    return {name: str(value) for name, value in loaded.items() if str(value or "").strip()}
+
+
+@router.get("/{tool_id}/search-config")
+async def get_search_config(
+    tool_id: uuid.UUID,
+    db: AsyncSession = Depends(get_db),
+    workspace_id: str | None = Depends(get_current_workspace),
+) -> dict[str, Any]:
+    """读取搜索服务配置。API Key 只写不读，仅返回是否已设置。"""
+    require("tools.manage")
+    ws = await _workspace_or_400(workspace_id)
+    record = await _owned_tool(db, ws, tool_id)
+    _search_tool_guard(record)
+    section = (record.config or {}).get("search") if isinstance(record.config, dict) else None
+    keys = _decrypted_keys(record)
+    return {
+        "id": str(record.id),
+        "provider": str((section or {}).get("provider") or ""),
+        "bocha_key_set": "bocha" in keys,
+        "tavily_key_set": "tavily" in keys,
+    }
+
+
+@router.put("/{tool_id}/search-config")
+async def update_search_config(
+    tool_id: uuid.UUID,
+    payload: SearchConfigPayload,
+    db: AsyncSession = Depends(get_db),
+    workspace_id: str | None = Depends(get_current_workspace),
+) -> dict[str, Any]:
+    """配置联网搜索服务商与 API Key（工作空间级，所有 Agent 共享）。
+
+    Key 复用外网工具的加密凭证字段，只写不读。"""
+    require("tools.manage")
+    ws = await _workspace_or_400(workspace_id)
+    record = await _owned_tool(db, ws, tool_id)
+    _search_tool_guard(record)
+    from cortexa.db.encryption import encrypt_value
+    from cortexa.tools.web_search import PROVIDERS
+
+    provider = (payload.provider or "").strip().lower()
+    if provider and provider not in PROVIDERS:
+        raise HTTPException(status_code=422, detail="搜索服务商无效")
+    keys = _decrypted_keys(record)
+    for field_name, key_name in (("bocha_api_key", "bocha"), ("tavily_api_key", "tavily")):
+        value = getattr(payload, field_name)
+        if value is None:
+            continue
+        value = value.strip()
+        if value:
+            keys[key_name] = value
+        else:
+            keys.pop(key_name, None)
+    config = dict(record.config or {}) if isinstance(record.config, dict) else {}
+    config["search"] = {"provider": provider}
+    record.config = config
+    record.auth_secret_enc = encrypt_value(json.dumps(keys, ensure_ascii=False)) if keys else None
+    record.updated_at = datetime.now(timezone.utc)
+    await db.commit()
+    await db.refresh(record)
+    return {"id": str(record.id), "provider": provider,
+            "bocha_key_set": "bocha" in keys, "tavily_key_set": "tavily" in keys}
+
+
+@router.post("/{tool_id}/search-config/test")
+async def test_search_config(
+    tool_id: uuid.UUID,
+    payload: SearchTestPayload,
+    db: AsyncSession = Depends(get_db),
+    workspace_id: str | None = Depends(get_current_workspace),
+) -> dict[str, Any]:
+    """用当前配置真实发起一次搜索，验证服务商与 Key 是否可用。"""
+    require("tools.manage")
+    ws = await _workspace_or_400(workspace_id)
+    record = await _owned_tool(db, ws, tool_id)
+    _search_tool_guard(record)
+    from cortexa.tools.web_search import build_provider_config, search_public_web
+    result = await search_public_web(payload.query, 3, None, build_provider_config(record))
+    results = result.get("results") or []
+    if result.get("error"):
+        return {"ok": False, "detail": result["error"], "latency_ms": result.get("duration_ms")}
+    first = results[0] if results else {}
+    return {"ok": True, "provider": result.get("provider"), "count": len(results),
+            "dated_count": sum(1 for r in results if r.get("recency") == "dated"),
+            "first_title": str(first.get("title") or "")[:60],
+            "latency_ms": result.get("duration_ms")}
 
 
 @router.delete("/{tool_id}", status_code=204)

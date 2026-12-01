@@ -27,7 +27,7 @@ from cortexa.api.schemas import (
     AgentPublishRequest,
     AgentPublishResponse,
 )
-from cortexa.db.models import Agent, AgentVersion, AgentRun, Conversation, Workspace
+from cortexa.db.models import Agent, AgentVersion, AgentRun, Conversation, Tool, Workspace
 from cortexa.runtime.policy import platform_config, resolve_effective_policy
 from cortexa.runtime.state import BudgetLimits
 from cortexa.security.access import actor_required, require
@@ -177,9 +177,21 @@ async def list_available_models() -> ModelProviderListOut:
 
 
 @router.get("/tools/web-search")
-async def web_search_status() -> dict:
-    from cortexa.tools.web_search import search_status
-    return search_status()
+async def web_search_status(
+    db: AsyncSession = Depends(get_db),
+    workspace_id: str | None = Depends(get_current_workspace),
+) -> dict:
+    """联网搜索状态：叠加工作空间内置工具上的配置页覆盖（服务商/API Key）。"""
+    from cortexa.tools.web_search import build_provider_config, search_status, search_tool_id
+    overrides = None
+    if workspace_id:
+        try:
+            record = await db.get(Tool, search_tool_id(uuid.UUID(str(workspace_id))))
+        except (ValueError, TypeError):
+            record = None
+        if record is not None:
+            overrides = build_provider_config(record)
+    return search_status(overrides)
 
 
 @router.get("/{agent_id}", response_model=AgentOut)

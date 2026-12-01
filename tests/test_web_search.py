@@ -341,3 +341,65 @@ def test_bocha_auth_error_surfaces_without_fallback(monkeypatch):
     result = asyncio.run(web.search_public_web('公开主题'))
     assert '鉴权失败' in result['error']
     assert result['results'] == []
+
+
+def test_search_config_overrides_take_priority(monkeypatch):
+    monkeypatch.setenv('WEB_SEARCH_PROVIDER', 'searxng')
+    monkeypatch.delenv('BOCHA_API_KEY', raising=False)
+    provider, setting, key = web.search_config({'provider': 'bocha', 'keys': {'bocha': 'from-db'}})
+    assert provider == 'bocha' and key == 'from-db'
+    # 未显式指定服务商时，自建 SearXNG（免密）仍然优先
+    monkeypatch.delenv('WEB_SEARCH_PROVIDER', raising=False)
+    provider, setting, key = web.search_config({'keys': {'tavily': 't9'}})
+    assert provider == 'searxng'
+
+
+def test_search_public_web_uses_overridden_key(monkeypatch):
+    monkeypatch.setenv('WEB_SEARCH_PROVIDER', 'searxng')
+    monkeypatch.delenv('BOCHA_API_KEY', raising=False)
+    def handler(request):
+        assert 'bochaai' in str(request.url)
+        assert request.headers['Authorization'] == 'Bearer from-db'
+        return httpx.Response(200, json={'code': 200, 'data': {'webPages': {'value': [{'name': 'x', 'url': 'https://a.example.com', 'summary': 's'}]}}})
+    original = httpx.AsyncClient
+    monkeypatch.setattr(web.httpx, 'AsyncClient', lambda **kw: original(**kw, transport=httpx.MockTransport(handler)))
+    result = asyncio.run(web.search_public_web('公开主题', 3, None, {'provider': 'bocha', 'keys': {'bocha': 'from-db'}}))
+    assert result['provider'] == '博查'
+    assert result['results'][0]['url'] == 'https://a.example.com'
+    assert 'from-db' not in str(result)
+
+
+def test_build_provider_config_reads_encrypted_keys():
+    from cortexa.db.encryption import encrypt_value
+    record = SimpleNamespace(config={'search': {'provider': 'bocha'}},
+                             auth_secret_enc=encrypt_value('{"bocha": "sk-abc"}'))
+    assert web.build_provider_config(record) == {'provider': 'bocha', 'keys': {'bocha': 'sk-abc'}}
+    assert web.build_provider_config(SimpleNamespace(config=None, auth_secret_enc=None)) is None
+    # 密文损坏时静默忽略而不是崩溃
+    assert web.build_provider_config(SimpleNamespace(config={'search': {'provider': 'tavily'}}, auth_secret_enc='garbage')) \
+        == {'provider': 'tavily', 'keys': {}}
+    # 无效服务商回退为空（继续跟随环境变量）
+    assert web.build_provider_config(SimpleNamespace(config={'search': {'provider': 'evil'}}, auth_secret_enc=None)) is None
+
+
+def test_load_tools_threads_provider_overrides(monkeypatch):
+    search = AsyncMock(return_value={'results': []})
+    monkeypatch.setattr(web, 'search_public_web', search)
+    async def scenario():
+        ws = uuid.uuid4()
+        agent = SimpleNamespace(workspace_id=ws, agent_type='llm', tool_ids=[str(web.search_tool_id(ws))])
+        db = AsyncMock()
+        db.get.return_value = SimpleNamespace(workspace_id=ws, status='active',
+                                              config={'search': {'provider': 'bocha'}}, auth_secret_enc=None)
+        tool = (await web.load_search_tools(agent, db, '公开主题'))[0]
+        await tool.ainvoke({'query': '公开主题'})
+        assert search.await_args.args[3] == {'provider': 'bocha', 'keys': {}}
+    asyncio.run(scenario())
+
+
+def test_decrypted_keys_roundtrip():
+    from cortexa.api.tools import _decrypted_keys
+    from cortexa.db.encryption import encrypt_value
+    assert _decrypted_keys(SimpleNamespace(auth_secret_enc=encrypt_value('{"bocha": "k1"}'))) == {'bocha': 'k1'}
+    assert _decrypted_keys(SimpleNamespace(auth_secret_enc='garbage')) == {}
+    assert _decrypted_keys(SimpleNamespace(auth_secret_enc=None)) == {}

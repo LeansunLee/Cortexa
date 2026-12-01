@@ -33,9 +33,15 @@
         </div>
         <div class="card-actions" v-else>
           <span class="builtin-note">内置工具 · 在智能体编辑页管理</span>
+          <button v-if="tool.name === 'web_search'" class="btn btn-ghost btn-sm" @click="openSearchConfig(tool)">
+            <SlidersHorizontal :size="14" /> 搜索服务
+          </button>
           <button v-if="tool.name === 'web_search'" class="btn btn-ghost btn-sm" @click="openSitePolicy(tool)">
             <ShieldCheck :size="14" /> 站点收敛
           </button>
+        </div>
+        <div v-if="tool.name === 'web_search' && searchMeta" class="policy-line">
+          搜索服务：{{ searchProviderLabel(searchMeta.provider) }} · 博查 Key {{ searchMeta.bocha_key_set ? '已设置' : '未设置' }}<template v-if="searchMeta.tavily_key_set"> · Tavily Key 已设置</template>
         </div>
         <div v-if="tool.name === 'web_search' && sitePolicyFor(tool)" class="policy-line">
           站点收敛：{{ policyModeLabel(sitePolicyFor(tool).mode) }}
@@ -93,6 +99,58 @@
         <div class="modal-actions">
           <button type="button" class="btn btn-ghost" @click="showSitePolicy = false">取消</button>
           <button type="button" class="btn btn-primary" :disabled="policySaving" @click="saveSitePolicy">{{ policySaving ? '保存中…' : '保存' }}</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 搜索服务配置弹窗（联网搜索） -->
+    <div v-if="showSearchCfg" class="modal-overlay" @click.self="showSearchCfg = false">
+      <div class="modal modal-wide">
+        <div class="modal-heading">
+          <h3>联网搜索 · 搜索服务</h3>
+          <button type="button" class="modal-close" aria-label="关闭搜索服务配置弹窗" @click="showSearchCfg = false">×</button>
+        </div>
+        <p class="page-hint">选择联网搜索的后端服务并配置 API Key，本空间内所有 Agent 共享。博查对中文新闻召回最好且结果自带发布时间（约 ¥0.036/次）；主通道故障或额度耗尽时自动回落自建 SearXNG。Key 加密保存，设置后不可再查看，只能覆盖或清除。</p>
+        <div class="form-group">
+          <label>服务商</label>
+          <select v-model="searchCfg.provider" class="select-field">
+            <option value="">跟随服务器配置（环境变量）</option>
+            <option value="bocha">博查 Bocha（推荐：中文新闻 + 发布时间）</option>
+            <option value="searxng">SearXNG（自建）</option>
+            <option value="tavily">Tavily（免费 1000 次/月）</option>
+          </select>
+        </div>
+        <div class="form-group">
+          <label>博查 API Key <LlmContextHint text="在 open.bochaai.com 注册后创建。留空表示不修改已保存的 Key；点「清除」才会删除。" /></label>
+          <div class="key-row">
+            <input v-model="searchCfg.bocha_api_key" type="password" autocomplete="new-password"
+                   :placeholder="searchMeta?.bocha_key_set ? '已保存（留空不修改）' : '填入博查 API Key'" />
+            <button v-if="searchCfg.bocha_api_key || searchMeta?.bocha_key_set" type="button" class="btn btn-ghost btn-sm" @click="clearSearchKey('bocha')">清除</button>
+          </div>
+        </div>
+        <div class="form-group">
+          <label>Tavily API Key</label>
+          <div class="key-row">
+            <input v-model="searchCfg.tavily_api_key" type="password" autocomplete="new-password"
+                   :placeholder="searchMeta?.tavily_key_set ? '已保存（留空不修改）' : '填入 Tavily API Key'" />
+            <button v-if="searchCfg.tavily_api_key || searchMeta?.tavily_key_set" type="button" class="btn btn-ghost btn-sm" @click="clearSearchKey('tavily')">清除</button>
+          </div>
+        </div>
+        <div class="form-group">
+          <label>连通性测试（按已保存的配置发起真实搜索）</label>
+          <div class="key-row">
+            <input v-model="searchTestQuery" maxlength="100" placeholder="搜索词，例如：摩托车行业最新新闻" />
+            <button type="button" class="btn btn-ghost btn-sm" :disabled="searchTesting" @click="runSearchTest">{{ searchTesting ? '测试中…' : '测试搜索' }}</button>
+          </div>
+          <div v-if="searchTestResult" :class="['test-result', searchTestResult.ok ? 'success' : 'error']">
+            <template v-if="searchTestResult.ok">✓ {{ searchTestResult.provider }} · {{ searchTestResult.count }} 条（含发布时间 {{ searchTestResult.dated_count }} 条）· {{ searchTestResult.latency_ms }}ms · {{ searchTestResult.first_title }}</template>
+            <template v-else>✕ {{ searchTestResult.detail }}</template>
+          </div>
+        </div>
+        <div v-if="searchCfgError" class="form-error">{{ searchCfgError }}</div>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-ghost" @click="showSearchCfg = false">取消</button>
+          <button type="button" class="btn btn-primary" :disabled="searchCfgSaving" @click="saveSearchConfig">{{ searchCfgSaving ? '保存中…' : '保存' }}</button>
         </div>
       </div>
     </div>
@@ -287,7 +345,7 @@
 </template>
 
 <script setup>
-import { Zap, Edit, X, Plug, ShieldCheck } from 'lucide-vue-next'
+import { Zap, Edit, X, Plug, ShieldCheck, SlidersHorizontal } from 'lucide-vue-next'
 import { ref, computed, onMounted } from 'vue'
 import { toolApi } from '../api'
 import LlmContextHint from '../components/LlmContextHint.vue'
@@ -355,6 +413,72 @@ async function saveSitePolicy() {
   } finally { policySaving.value = false }
 }
 const policyToolId = ref('')
+
+// ---- 联网搜索：搜索服务配置 ----
+const SEARCH_PROVIDER_LABELS = { '': '跟随服务器配置', searxng: 'SearXNG（自建）', bocha: '博查', tavily: 'Tavily' }
+const searchProviderLabel = (p) => SEARCH_PROVIDER_LABELS[p] || p || '跟随服务器配置'
+const showSearchCfg = ref(false)
+const searchCfgToolId = ref('')
+const searchMeta = ref(null)
+const searchCfg = ref({ provider: '', bocha_api_key: '', tavily_api_key: '' })
+const searchCleared = ref({ bocha: false, tavily: false })
+const searchCfgSaving = ref(false)
+const searchCfgError = ref('')
+const searchTesting = ref(false)
+const searchTestQuery = ref('摩托车行业最新新闻')
+const searchTestResult = ref(null)
+
+async function openSearchConfig(tool) {
+  searchCfgToolId.value = tool.id
+  searchCfgError.value = ''
+  searchTestResult.value = null
+  searchTestQuery.value = '摩托车行业最新新闻'
+  try {
+    const { data } = await toolApi.getSearchConfig(tool.id)
+    searchMeta.value = data
+    searchCfg.value = { provider: data.provider || '', bocha_api_key: '', tavily_api_key: '' }
+  } catch (e) {
+    searchCfgError.value = e?.response?.data?.detail || '读取配置失败'
+    if (!searchMeta.value) searchMeta.value = { provider: '', bocha_key_set: false, tavily_key_set: false }
+  }
+  searchCleared.value = { bocha: false, tavily: false }
+  showSearchCfg.value = true
+}
+function clearSearchKey(kind) {
+  searchCfg.value[kind + '_api_key'] = ''
+  searchCleared.value[kind] = true
+}
+function buildSearchPayload() {
+  // 空且未点清除 → null（不修改）；点过清除 → ''（删除）；有输入 → 覆盖
+  const payload = { provider: searchCfg.value.provider || '' }
+  for (const kind of ['bocha', 'tavily']) {
+    const field = kind + '_api_key'
+    const value = (searchCfg.value[field] || '').trim()
+    payload[field] = value || (searchCleared.value[kind] ? '' : null)
+  }
+  return payload
+}
+async function saveSearchConfig() {
+  searchCfgSaving.value = true
+  searchCfgError.value = ''
+  try {
+    const { data } = await toolApi.updateSearchConfig(searchCfgToolId.value, buildSearchPayload())
+    searchMeta.value = { ...searchMeta.value, ...data }
+    showSearchCfg.value = false
+  } catch (e) {
+    searchCfgError.value = e?.response?.data?.detail || '保存失败，请重试'
+  } finally { searchCfgSaving.value = false }
+}
+async function runSearchTest() {
+  searchTesting.value = true
+  searchTestResult.value = null
+  try {
+    const { data } = await toolApi.testSearchConfig(searchCfgToolId.value, { query: searchTestQuery.value || '摩托车行业最新新闻' })
+    searchTestResult.value = data
+  } catch (e) {
+    searchTestResult.value = { ok: false, detail: e?.response?.data?.detail || '测试请求失败' }
+  } finally { searchTesting.value = false }
+}
 
 const emptyForm = () => ({
   name: '',
@@ -438,6 +562,10 @@ const loadTools = async () => {
         const { data: p } = await toolApi.getSitePolicy(search.id)
         policies.value = { ...policies.value, [search.id]: p.site_policy }
       } catch { /* 无策略则显示为默认不限 */ }
+      try {
+        const { data: c } = await toolApi.getSearchConfig(search.id)
+        searchMeta.value = c
+      } catch { /* 无权限或未配置时不显示摘要行 */ }
     }
   } catch {}
 }
@@ -595,6 +723,8 @@ onMounted(() => { loadTools(); loadAgents() })
 .domain-tag{display:inline-flex;align-items:center;gap:6px;padding:4px 8px;border-radius:6px;background:var(--surface-2,#f3f4f6);font-size:12px}
 .domain-tag button{border:0;background:none;cursor:pointer;color:inherit;padding:0 2px}
 .policy-presets{display:flex;gap:8px;margin-top:8px;flex-wrap:wrap}
+.key-row{display:flex;gap:8px;align-items:center}
+.key-row input{flex:1;min-width:0}
 .type-badge { font-size: 11px; padding: 1px 7px; border-radius: 999px; color: #fff; }
 .provider-http { background: #3b82f6; }
 .provider-mcp { background: #8b5cf6; }

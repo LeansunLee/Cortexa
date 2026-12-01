@@ -158,7 +158,10 @@ export const toolApi = {
   validate: (data) => api.post('/tools/validate', data),
   agentsLookup: () => api.get('/tools/agents-lookup'),
   getSitePolicy: (id) => api.get(`/tools/${id}/site-policy`),
-  updateSitePolicy: (id, data) => api.put(`/tools/${id}/site-policy`, data)
+  updateSitePolicy: (id, data) => api.put(`/tools/${id}/site-policy`, data),
+  getSearchConfig: (id) => api.get(`/tools/${id}/search-config`),
+  updateSearchConfig: (id, data) => api.put(`/tools/${id}/search-config`, data),
+  testSearchConfig: (id, data) => api.post(`/tools/${id}/search-config/test`, data)
 }
 
 // Skill API（技能库）

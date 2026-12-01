@@ -82,24 +82,60 @@ def _normalized_provider_setting(provider: str):
     return setting
 
 
-def _provider_has_required_config(provider: str, setting) -> bool:
-    return bool(setting and (not setting[1] or os.getenv(setting[1], "").strip()))
+def _provider_has_required_config(provider: str, setting, keys: dict | None = None) -> bool:
+    if not setting:
+        return False
+    if not setting[1]:
+        return True
+    return bool(str((keys or {}).get(provider) or "").strip() or os.getenv(setting[1], "").strip())
 
 
-def search_config():
-    provider = os.getenv("WEB_SEARCH_PROVIDER", "").strip().lower()
+def search_config(overrides: dict | None = None):
+    """解析本轮生效的服务商配置：配置页覆盖项优先于环境变量。
+
+    overrides: {"provider": str, "keys": {"bocha": "...", "tavily": "..."}}
+    """
+    overrides = overrides or {}
+    keys = overrides.get("keys") or {}
+    provider = str(overrides.get("provider") or "").strip().lower() or os.getenv("WEB_SEARCH_PROVIDER", "").strip().lower()
     if not provider:
         provider = next((
             name for name in PROVIDERS
-            if _provider_has_required_config(name, _normalized_provider_setting(name))
+            if _provider_has_required_config(name, _normalized_provider_setting(name), keys)
         ), "bocha")
     setting = _normalized_provider_setting(provider)
-    key = os.getenv(setting[1], "").strip() if setting and setting[1] else ""
+    key = str(keys.get(provider) or "").strip() or (os.getenv(setting[1], "").strip() if setting and setting[1] else "")
     return provider, setting, key
 
 
-def search_status():
-    provider, setting, key = search_config()
+def build_provider_config(record) -> dict | None:
+    """从内置 web_search 工具记录组装配置页覆盖项。
+
+    服务商存在 ``config.search.provider``；API Key 以 JSON 加密存放在
+    ``auth_secret_enc``（复用外网工具的凭证字段，只写不读）。
+    """
+    config = getattr(record, "config", None)
+    section = config.get("search") if isinstance(config, dict) else None
+    keys: dict = {}
+    secret_enc = getattr(record, "auth_secret_enc", None)
+    if secret_enc:
+        try:
+            from cortexa.db.encryption import decrypt_value
+            loaded = json.loads(decrypt_value(secret_enc))
+            if isinstance(loaded, dict):
+                keys = {name: str(value).strip() for name, value in loaded.items() if str(value or "").strip()}
+        except Exception:
+            keys = {}
+    provider = str((section or {}).get("provider") or "").strip().lower()
+    if provider not in PROVIDERS:
+        provider = ""
+    if not provider and not keys:
+        return None
+    return {"provider": provider, "keys": keys}
+
+
+def search_status(overrides: dict | None = None):
+    provider, setting, key = search_config(overrides)
     configured = bool(setting and (provider == "searxng" or key))
     return {"provider": provider, "provider_name": setting[0] if setting else provider,
             "configured": configured, "requires_api_key": provider != "searxng",
@@ -292,8 +328,8 @@ async def _attempt(provider, setting, key, query, search_query, recency, max_res
         return {"query": query, "results": [], "error": "联网搜索失败或超时，请稍后重试；本次未取得可核实的网页结果。"}, True
 
 
-async def search_public_web(query: str, max_results: int = 5, site_policy=None):
-    provider, setting, key = search_config()
+async def search_public_web(query: str, max_results: int = 5, site_policy=None, search_cfg=None):
+    provider, setting, key = search_config(search_cfg)
     if not setting or (provider != "searxng" and not key):
         return {"query": query, "results": [], "error": "联网搜索尚未配置有效服务或 API Key，请联系管理员配置后使用；本次未发起联网搜索。"}
     # A：时效类提问在检索词里追加当前年月，提升近期内容的召回
@@ -335,7 +371,7 @@ async def effective_search_rules(agent, db, tools) -> str:
     return "".join(parts)
 
 
-def make_search_tool(sources=None, site_policy=None):
+def make_search_tool(sources=None, site_policy=None, search_cfg=None):
     cache = {}
     count = 0
     lock = asyncio.Lock()
@@ -349,7 +385,7 @@ def make_search_tool(sources=None, site_policy=None):
             if count >= 3:
                 return {"error": "本轮已达到三次联网搜索预算，请根据已有结果回答。", "results": []}
             count += 1
-            result = await search_public_web(query, max_results, site_policy)
+            result = await search_public_web(query, max_results, site_policy, search_cfg)
             cache[key] = result
             if sources is not None:
                 seen = {s.get("url") for s in sources}
@@ -399,7 +435,8 @@ async def load_search_tools(agent, db, query="", sources=None):
     policy = parse_policy(record.config)
     if not policy.active:
         policy = env_policy()
-    return [make_search_tool(sources, policy)]
+    search_cfg = build_provider_config(record)
+    return [make_search_tool(sources, policy, search_cfg)]
 
 
 async def invoke_with_tools(model, messages, tools, usage=None, required_tools=None, question_agent=None):
