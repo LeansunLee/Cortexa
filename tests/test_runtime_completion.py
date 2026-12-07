@@ -164,6 +164,65 @@ def test_budget_finalization_cannot_publish_fabricated_denial():
     assert not loop.reply
 
 
+def test_budget_wrapup_delivers_partial_draft_despite_unresolved():
+    """收尾阶段的诚实完成声明（含未满足条件）直接交付为部分结果，不再停下问用户。"""
+    from test_goal_loop import tool_call
+
+    loop, _, _ = make_loop()
+    loop.payload["force_finalizing"] = True
+    loop.payload["observations"] = [{"source_type": "DATA", "action_id": "data1", "status": "SUCCESS"}]
+    ask = ask_binding()
+    model = FakeModel(
+        [
+            [
+                tool_call(
+                    name="complete_task",
+                    args={
+                        "answer": "以下为标明数据缺失的销售策略草案",
+                        "requirements": [
+                            {"requirement": "经营基线", "kind": "data", "satisfied": True, "observation_ids": ["data1"]},
+                            {"requirement": "竞品300-400cc细分市场上险量", "kind": "data", "satisfied": False},
+                        ],
+                        "unresolved": ["竞品300-400cc细分市场上险量未取得"],
+                    },
+                )
+            ]
+        ]
+    )
+    events = run(loop, model, [binding(kind=CapabilityType.AGENT), ask])
+    assert loop.state.status == GoalStatus.COMPLETE
+    assert loop.state.partial is True
+    ask.invoke.assert_not_awaited()
+    assert any(e.get("content") == "以下为标明数据缺失的销售策略草案" for e in events)
+
+
+def test_budget_wrapup_still_parks_on_review_fabricated_denial():
+    """收尾阶段的完成声明若把未拒绝的参与者标记为拒绝，仍停下而不是交错误草案。"""
+    from test_goal_loop import tool_call
+
+    loop, _, _ = make_loop()
+    loop.payload["force_finalizing"] = True
+    ask = ask_binding()
+    model = FakeModel(
+        [
+            [
+                tool_call(
+                    name="complete_task",
+                    args={
+                        "answer": "数据分析部门协作已被拒绝，以下仅基于现有信息。",
+                        "requirements": [],
+                        "denied_agents": ["数据分析部门"],
+                    },
+                )
+            ]
+        ]
+    )
+    run(loop, model, [binding(kind=CapabilityType.AGENT), ask])
+    assert loop.state.status == GoalStatus.WAITING
+    assert loop.state.reason == "user_decision_required"
+    ask.invoke.assert_awaited_once()
+
+
 def test_structured_completion_detects_missing_conditions_without_keywords():
     from test_goal_loop import tool_call
 

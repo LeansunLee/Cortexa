@@ -489,9 +489,17 @@ class GoalLoop:
                     gap = review_gap or completion_gap(round_text, self.state, bindings, self.payload)
                     if gap and phase == BudgetPhase.FINALIZING:
                         self.state.partial = True
-                    if gap and "ask_user" in by_name and (
-                        phase != BudgetPhase.FINALIZING or review_gap or gap.startswith("回复声称协作被拒绝")
-                    ):
+                    # Budget wrap-up never parks the Goal on the user for missing
+                    # data: the wrap-up rules already tell the model to deliver a
+                    # draft that marks what is missing, and the parked options
+                    # cannot conjure budget that no longer exists (answering
+                    # "继续获取所需数据" resumes with the same exhausted budget).
+                    # Fabricated denial claims still stop - a wrong draft is
+                    # worse than no draft.
+                    denial_gap = (gap or "").startswith("回复声称协作被拒绝") or (review_gap or "").startswith(
+                        "完成声明把本轮未拒绝的参与者标记为拒绝"
+                    )
+                    if gap and "ask_user" in by_name and (phase != BudgetPhase.FINALIZING or denial_gap):
                         messages.pop()  # An unaccepted draft is not an execution fact.
                         self.record("Completion needs data or user decision", reason=gap)
                         if phase != BudgetPhase.FINALIZING and not self.payload.get("completion_gap_checked") and self.budget.can_expand(max_replans=1, llm_calls=1, max_steps=1):
