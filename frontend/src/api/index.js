@@ -88,9 +88,15 @@ export const agentOpsApi = {
   archiveMemory: (id, memory) => api.delete(`/agent-operations/${id}/memories/${memory}`),
 }
 
-// Chat API
-export const chatApi = {
-  send: (data) => api.post('/chat', data)
+// Automation API
+export const automationApi = {
+  list: (params) => api.get('/automations', { params }),
+  get: id => api.get(`/automations/${id}`),
+  create: data => api.post('/automations', data),
+  update: (id, data) => api.patch(`/automations/${id}`, data),
+  remove: id => api.delete(`/automations/${id}`),
+  run: id => api.post(`/automations/${id}/run`, null, { timeout: 60000 }),
+  runs: id => api.get(`/automations/${id}/runs`)
 }
 
 // Conversation Artifact API
@@ -184,6 +190,7 @@ export const conversationApi = {
   update: (id, data) => api.patch(`/conversations/${id}`, data),
   messages: (convId) => api.get(`/conversations/${convId}/messages`),
   sendMessage: (convId, data) => api.post(`/conversations/${convId}/messages`, data, { timeout: 610000 }),
+  cancelStream: (convId) => api.post(`/conversations/${convId}/messages/stream/cancel`),
   regenerate: (convId) => api.post(`/conversations/${convId}/regenerate`, {}, { timeout: 610000 }),
   delete: (convId) => api.delete(`/conversations/${convId}`)
 }
@@ -282,9 +289,11 @@ export const usableAgentApi = { list: () => api.get('/auth/agents') }
 export const workApi = {
   recommendations: data => api.post('/works/assignee-recommendations', data),
   members: () => api.get('/works/members'),
+  supervisor: userId => api.get(`/organization/members/${userId}/supervisor`),
   list: params => api.get('/works', { params }),
   get: id => api.get(`/works/${id}`),
   create: data => api.post('/works', data),
+  batch: data => api.post('/works/batch', data, { timeout: 120000 }),
   update: (id, data) => api.patch(`/works/${id}`, data),
   action: (id, action, comment = '') => api.post(`/works/${id}/${action}`, { comment }),
   remove: id => api.delete(`/works/${id}`),

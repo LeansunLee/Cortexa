@@ -24,6 +24,7 @@ from cortexa.conversation.questions import (
 )
 from cortexa.db.engine import async_session_factory
 from cortexa.db.models import Conversation, ConversationMessage
+from cortexa.runtime.stream_hub import get_or_create_hub
 from cortexa.runtime.store import own_conversation
 from cortexa.security.access import require_agent_use
 
@@ -205,6 +206,9 @@ def wrap_completion(response, conv_id, question_id=None, *, goal_id=None):
 
     queue = asyncio.Queue(maxsize=256)
     connection = {"connected": True, "attached": False}
+    # Tap every frame into the shared stream hub so reopening the conversation
+    # replays and follows the live reply (page-refresh resume), same as chat.
+    hub = get_or_create_hub(conv_id)
 
     async def drive():
         from cortexa.memory.integration import request_session_token
@@ -244,6 +248,7 @@ def wrap_completion(response, conv_id, question_id=None, *, goal_id=None):
         completed = False
         try:
             async for item in response.body_iterator:
+                hub.publish(item)
                 if isinstance(item, str) and item.startswith("data: "):
                     try:
                         event = json.loads(item[6:])
@@ -263,6 +268,7 @@ def wrap_completion(response, conv_id, question_id=None, *, goal_id=None):
             if completed and question_id:
                 await finish_question(conv_id, question_id)
         finally:
+            hub.finish()
             if execution_id and workers.get(str(execution_id)) is current:
                 workers.pop(str(execution_id), None)
                 release(execution_id)
@@ -281,6 +287,7 @@ def wrap_completion(response, conv_id, question_id=None, *, goal_id=None):
 
 
     worker = asyncio.create_task(drive())
+    hub.task = worker
     _decision_tasks.add(worker)
     worker.add_done_callback(_decision_tasks.discard)
     from cortexa.runtime.background import workers, heartbeat, release
@@ -382,7 +389,7 @@ async def continue_agent(context, answer, conv_id, emit):
     )
     query = original_query + "\n用户回答：" + answer
     messages.append(HumanMessage(content=answer))
-    sources = []
+    sources = [dict(item) for item in context.get("sources") or []]
     if context.get("project_ids"):
         from cortexa.projects.service import summaries
         from cortexa.agents.prompts import reference_message
@@ -400,6 +407,8 @@ async def continue_agent(context, answer, conv_id, emit):
             *await load_search_tools(agent, db, query, sources),
             ask_user_tool(),
         ]
+        from cortexa.agents.retrieval_tools import retrieval_tools
+        tools.extend(retrieval_tools(agent, sources=sources))
     bound = model.bind_tools(tools)
     from cortexa.agents.usage import UsageTotals
 
@@ -435,6 +444,8 @@ async def continue_agent(context, answer, conv_id, emit):
                 )
         if not response.tool_calls:
             text = "".join(chunks)
+            if sources:
+                context["sources"] = [dict(item) for item in sources]
             emit({"type": "token", "content": text})
             return text
         if iteration == remaining:
@@ -458,9 +469,12 @@ async def continue_agent(context, answer, conv_id, emit):
             raw = cache[key] if key in cache and call["name"] != "ask_user" else await tool.ainvoke(call["args"])
             cache[key] = raw
             results.append(ToolMessage(content=str(raw), tool_call_id=call["id"]))
-            pause_after_tool(raw, agent, messages, response, results, call, remaining=remaining - iteration - 1)
+            pause_after_tool(raw, agent, messages, response, results, call,
+                             remaining=remaining - iteration - 1, sources=sources)
         messages.extend([response, *results])
         context["messages"] = serialize_messages(messages)
+        if sources:
+            context["sources"] = [dict(item) for item in sources]
 
 
 async def continue_chain(context, answer, conv_id, emit):
@@ -559,8 +573,15 @@ def legacy_response(conv_id, question_id, public, context, text):
         async def execute():
             try:
                 result = await continue_chain(context, text, conv_id, queue.put_nowait)
+                merged_sources = context.get("sources") or (context.get("parent") or {}).get("sources") or []
+                metadata = {}
+                if merged_sources:
+                    from cortexa.api.conversations import _dedupe_sources
+                    metadata["sources"] = _dedupe_sources(merged_sources)
                 async with async_session_factory() as db:
-                    msg = ConversationMessage(conversation_id=conv_id, role="assistant", content=result)
+                    msg = ConversationMessage(
+                        conversation_id=conv_id, role="assistant", content=result, metadata_json=metadata
+                    )
                     db.add(msg)
                     await db.commit()
                     msg_id = str(msg.id)

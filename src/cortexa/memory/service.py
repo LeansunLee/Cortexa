@@ -167,12 +167,12 @@ async def store_memory(workspace_id, agent_id, memory_data, source_type="convers
     return await ingest(db, agent_id, data, source)
 
 
-async def retrieve_memories(workspace_id, agent_id, query, db, top_k=5):
+async def retrieve_memories(workspace_id, agent_id, query, db, top_k=5, overview=False):
     if workspace_id != actor_required().workspace_id:
         from fastapi import HTTPException
 
         raise HTTPException(403, "跨空间记忆不可访问")
-    return (await retrieve(db, agent_id, query, top_k=top_k)).memories
+    return (await retrieve(db, agent_id, query, top_k=top_k, overview=overview)).memories
 
 
 def format_memories_for_prompt(memories):

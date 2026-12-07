@@ -201,9 +201,6 @@ async def authorize_request(request: Request):
     if module == "config":
         require("config.manage")
         return
-    if module == "chat":
-        # Legacy process-global chat sessions have no owner; retire this bypass entirely.
-        raise HTTPException(410, "请使用已授权 Agent 的对话接口")
     if module == "workspaces":
         if method == "POST":
             require("workspaces.create")
@@ -224,6 +221,8 @@ async def authorize_request(request: Request):
         return
     if module in ("works", "work-candidates", "projects"):
         return  # Workspace membership above; Work service validates participants and actions.
+    if module == "automations":
+        return  # Workspace membership above; API enforces owner/manager visibility.
     if module == "agents":
         if method == "GET":
             require("agent.read")
@@ -279,8 +278,6 @@ async def authorize_request(request: Request):
         code = {
             "data": "data.manage",
             "tools": "tools.manage",
-            "workflows": "workflows.manage",
-            "tasks": "tasks.manage",
             "memories": "agent.operate",
         }.get(module)
         if module == "knowledge":

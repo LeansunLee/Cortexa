@@ -297,7 +297,8 @@ def test_real_stream_tool_results_are_unchanged_and_cached_once(monkeypatch, ena
 
     class Model:
         def bind_tools(self, tools):
-            assert tools == [legacy_tool]
+            assert legacy_tool in tools
+            assert {"knowledge_retrieve", "memory_retrieve"} <= {tool.name for tool in tools}
             return self
 
         async def astream(self, messages):
@@ -312,7 +313,7 @@ def test_real_stream_tool_results_are_unchanged_and_cached_once(monkeypatch, ena
             else:
                 yield AIMessageChunk(content="原有回答")
 
-    monkeypatch.setattr("cortexa.config.llm_providers.create_llm", lambda name: Model())
+    monkeypatch.setattr("cortexa.config.llm_providers.create_llm", lambda name, config_path=None: Model())
     monkeypatch.setattr(
         api, "_load_agent_capabilities", AsyncMock(return_value=[{"capability": cap, "data_source": None}])
     )
@@ -334,39 +335,49 @@ def test_real_stream_tool_results_are_unchanged_and_cached_once(monkeypatch, ena
     assert any(entry["stage"] == "runtime_observation" for entry in public) == (enabled and allowed)
 
 
-@pytest.mark.parametrize("unreadable", [False, True])
-def test_stream_retrieval_uses_existing_results_and_does_not_change_model_input(monkeypatch, unreadable):
-    from cortexa.api import conversations as api
+def test_stream_offers_retrieval_tools_without_prefetching(monkeypatch):
+    from cortexa.agents import retrieval_tools
 
-    run, saved, calls, _ = stream_fixture(monkeypatch, enabled=False, content="分析内部资料")
-    monkeypatch.setattr(api, "capability_shadow_enabled", lambda path: True)
+    executed = []
 
-    def retrieve(agent, query, db, sources=None, stats=None):
-        async def execute():
-            if unreadable:
-                stats.update(unreadable_count=1)
-                return "原有文档读取失败说明"
-            sources.append({"type": "knowledge_base", "document_id": "doc", "name": "说明", "description": "原有知识"})
-            return "原有知识"
+    async def knowledge(agent, query, *, context_budget=6000, sources=None):
+        executed.append(query)
+        evidence = [{"type": "knowledge_base", "document_id": "doc", "name": "说明", "description": "原有知识"}]
+        if sources is not None:
+            sources.extend(evidence)
+        return "原有知识", evidence, {"evidence_status": "DIRECT_AVAILABLE"}
 
-        return execute()
+    monkeypatch.setattr(retrieval_tools, "execute_knowledge", knowledge)
 
-    monkeypatch.setattr(api, "_retrieve_knowledge", retrieve)
-    monkeypatch.setattr(api, "retrieve_memories", AsyncMock(return_value=[SimpleNamespace(id="mem")]))
-    monkeypatch.setattr(api, "format_memories_for_prompt", lambda memories: "原有记忆")
+    class Model:
+        def __init__(self):
+            self.round = 0
+
+        def bind_tools(self, tools):
+            names = {tool.name for tool in tools}
+            assert {"knowledge_retrieve", "memory_retrieve"} <= names
+            return self
+
+        async def astream(self, messages):
+            self.round += 1
+            if self.round == 1:
+                yield AIMessageChunk(
+                    content="",
+                    tool_call_chunks=[
+                        {"name": "knowledge_retrieve", "args": '{"query":"内部资料"}', "id": "k1", "index": 0},
+                    ],
+                )
+            else:
+                yield AIMessageChunk(content="基于知识回答")
+
+    run, saved, _, _ = stream_fixture(monkeypatch, enabled=False, debug=True, content="分析内部资料")
+    monkeypatch.setattr("cortexa.config.llm_providers.create_llm", lambda name, config_path=None: Model())
     events = asyncio.run(run())
     assert not any(event["type"] == "error" for event in events), events
-    assert saved[-1].content == "原有回答" and len(calls) == 1
-    text = json.dumps(calls[0], ensure_ascii=False)
-    assert "原有记忆" in text and ("原有文档读取失败说明" if unreadable else "原有知识") in text
-    assert "Observation" not in text
-    entries = [
-        entry["detail"] for entry in saved[-1].metadata_json["debug_trace"] if entry["stage"] == "runtime_observation"
-    ]
-    assert [(entry["source_type"], entry["observation_status"]) for entry in entries] == [
-        ("KNOWLEDGE", "FAILED" if unreadable else "SUCCESS"),
-        ("MEMORY", "SUCCESS"),
-    ]
+    assert executed == ["内部资料"]
+    assert saved[-1].content == "基于知识回答"
+    done = next(event for event in events if event["type"] == "done")
+    assert any(source.get("document_id") == "doc" for source in done.get("sources", []))
 
 
 def test_proxy_stream_maps_readiness_without_adding_any_local_model_call(monkeypatch):

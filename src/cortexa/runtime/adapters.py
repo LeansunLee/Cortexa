@@ -5,6 +5,8 @@ from copy import deepcopy
 from dataclasses import dataclass
 from typing import Any
 
+from cortexa.agents.retrieval_tools import KNOWLEDGE_TIMEOUT, MEMORY_TIMEOUT
+
 from .capabilities import CapabilityDescriptor, CapabilityType
 from .observations import Observation
 from .observations import ObservationStatus as Status
@@ -48,7 +50,9 @@ class CapabilityAdapter:
                 {
                     "type": "memory",
                     "memory_id": str(item.id),
-                    "name": "记忆 · " + str(getattr(item, "subject_name", None) or getattr(item, "type", "业务记忆"))[:80],
+                    "name": "记忆 · " + str(
+                        getattr(item, "subject_name", None) or getattr(item, "type", "业务记忆")
+                    )[:80],
                     "source_mode": getattr(item, "source_mode", None),
                     "confidence": getattr(item, "confidence", None),
                     "has_conflict": getattr(item, "has_conflict", False),
@@ -59,7 +63,9 @@ class CapabilityAdapter:
             return observation
         if cap.type == CapabilityType.KNOWLEDGE:
             observation.status = Status.SUCCESS if observation.evidence else Status.UNKNOWN if raw else Status.EMPTY
-            if any(item.get("truncated") for item in observation.evidence if isinstance(item, dict)):
+            if observation.metadata.get("truncated") or any(
+                item.get("truncated") for item in observation.evidence if isinstance(item, dict)
+            ):
                 observation.status = Status.PARTIAL
             if observation.metadata.get("pending_count") or observation.metadata.get("unreadable_count"):
                 observation.status = (
@@ -70,14 +76,21 @@ class CapabilityAdapter:
                     else Status.FAILED
                 )
                 observation.error = {"type": "knowledge_not_fully_readable"}
-            if observation.metadata.get("evidence_status") == "EVIDENCE_INSUFFICIENT":
+            evidence_status = observation.metadata.get("evidence_status")
+            if evidence_status == "EVIDENCE_UNVERIFIED":
+                observation.status = Status.PARTIAL
+                observation.summary = "知识检索证据等级未判定"
+            elif evidence_status == "EVIDENCE_INSUFFICIENT":
                 if not (observation.metadata.get("pending_count") or observation.metadata.get("unreadable_count")):
                     observation.status = Status.PARTIAL if observation.evidence else Status.EMPTY
-                observation.summary = "知识检索证据不足（Evidence Insufficient）；参考资料不能支持目标事实"
+                observation.summary = "知识检索仍有事项缺少直接证据"
             else:
                 observation.summary = f"知识检索返回 {len(observation.evidence)} 个来源"
             if "direct_count" in observation.metadata:
                 observation.summary += f"；直接证据 {observation.metadata['direct_count']} 份"
+            if observation.metadata.get("summary_only_count"):
+                observation.status = Status.PARTIAL
+                observation.summary += "；部分来源只提供摘要"
             # A nonempty legacy text can consist solely of processing/read-failure notices.
             return observation
         if cap.type == CapabilityType.AGENT and hasattr(raw, "result"):
@@ -206,7 +219,7 @@ def retrieval_adapter(agent, kind: CapabilityType) -> CapabilityAdapter:
             requires_confirmation=False,
             input_schema={"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]},
             context_policy={"mode": "agent_owned_retrieval", "enforced_by": "legacy_executor"},
-            timeout=10 if kind == CapabilityType.KNOWLEDGE else 5,
+            timeout=KNOWLEDGE_TIMEOUT + 1 if kind == CapabilityType.KNOWLEDGE else MEMORY_TIMEOUT,
         )
     )
 

@@ -84,7 +84,13 @@ def test_markup_guard_suppresses_split_sentinel_and_flushes_tail():
 
 
 # ---------------------------------------------------------------- PDT-17
-TOOLS = [tool("query_cap"), SimpleNamespace(name="query_cap2", description="两车型对比，model_a/model_b 模糊模式")]
+# 强业务动词只有在问题同时命中工具覆盖的业务主题时才强制数据查询；主题未命中
+# （包括关于 Agent 自身记忆的元问题）交给模型自行选择检索工具。
+TOOLS = [
+    tool("query_cap"),
+    SimpleNamespace(name="query_cap2", description="两车型对比，model_a/model_b 模糊模式"),
+    SimpleNamespace(name="query_cap3", description="查询数据能力：黑旗500。按需查询价格与版本。"),
+]
 
 
 @pytest.mark.parametrize("query,expected", [
@@ -94,6 +100,10 @@ TOOLS = [tool("query_cap"), SimpleNamespace(name="query_cap2", description="两�
     ("查一下最新的黑旗500价格", True),
     ("黑旗500多少钱", True),
     ("列出黑旗500的所有版本", True),
+    # 数据工具不覆盖的主题：不得强制数据查询，否则会替换掉正确的检索回答。
+    ("你记住了哪些事情", False),
+    ("你现在有多少条记忆", False),
+    ("你的记忆里有什么", False),
 ])
 def test_meta_questions_skip_forced_grounding(query, expected):
     assert should_require_business_tool(query, TOOLS) is expected

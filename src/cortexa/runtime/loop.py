@@ -30,6 +30,7 @@ from cortexa.runtime.observations import Observation
 from cortexa.runtime.projection import model_result_text
 from cortexa.runtime.recovery import reset_unstarted_agent, unstarted_agent_action
 from cortexa.runtime.state import Action, BudgetPhase, GoalStatus, RuntimeBudget, RuntimeHalt
+from cortexa.tools.runtime import promote_text_tool_calls
 from cortexa.usage.context import usage_scope
 
 
@@ -420,6 +421,17 @@ class GoalLoop:
                         self.record("Ignored empty provider tool-call placeholders", count=empty_calls)
                         response = response.model_copy(update={"tool_calls": remaining_calls})
                         calls = remaining_calls
+                # A provider may mix one native call with text-format calls in
+                # the same response (observed with Mimo); promote the text half
+                # so promised collaborators are not silently dropped.
+                markup_text = response.content if isinstance(response.content, str) else "".join(
+                    block if isinstance(block, str) else block.get("text", "")
+                    for block in (response.content or [])
+                ) if isinstance(response.content, list) else ""
+                native_calls = len(calls)
+                response = promote_text_tool_calls(response, active_tools)
+                calls = response.tool_calls or []
+                dropped_markup = bool(markup_text) and raw_tool_call_syntax(markup_text) and len(calls) == native_calls
                 if response.invalid_tool_calls or not valid_tool_call_batch(calls):
                     self.record(
                         "Invalid tool call batch",
@@ -801,13 +813,14 @@ class GoalLoop:
                                         "injected_context": result_text,
                                     })
                                     self.publish("runtime_retrieval", entry=self.trace[-1])
-                                cache[fingerprint] = {
-                                    "text": result_text,
-                                    "status": status,
-                                    "repairable": result.observation.metadata.get(
-                                        "repairable_from_observations", False
-                                    ),
-                                }
+                                if result.observation.metadata.get("evidence_status") != "EVIDENCE_UNVERIFIED":
+                                    cache[fingerprint] = {
+                                        "text": result_text,
+                                        "status": status,
+                                        "repairable": result.observation.metadata.get(
+                                            "repairable_from_observations", False
+                                        ),
+                                    }
                             self.state.current_action.phase = "completed"
                             self.state.current_action.observation_status = status
                             self.record("Observation", observation_status=status, reused_cache=reused)
@@ -850,6 +863,14 @@ class GoalLoop:
                                             for c in response.tool_calls if c['id'] not in finished)
                         self.payload["messages"] = serialize_messages(messages)
                         raise halt
+                    if dropped_markup and phase != BudgetPhase.FINALIZING and self.budget.remaining("max_replans") > 0:
+                        self.budget.reserve(max_replans=1)
+                        self.record("Unparseable tool-call markup fed back for bounded retry")
+                        messages.append(SystemMessage(
+                            content="你上一轮回复中混入的文本格式工具调用无法解析、未被执行。"
+                            "已经执行的调用无需重复；如果其中某些操作仍然需要，请改用标准原生工具调用重新发起，"
+                            "不要在回复正文里书写工具调用语法。"
+                        ))
                 self.payload["messages"] = serialize_messages(messages)
                 self.payload["final_reply"] = self.reply
                 self.record("Goal state updated")

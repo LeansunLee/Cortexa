@@ -117,7 +117,7 @@ async def save_question(conv_id, public, context, *, sessions=None):
     return public
 
 
-def pause_after_tool(raw, agent, messages, response, results, call, *, remaining=5):
+def pause_after_tool(raw, agent, messages, response, results, call, *, remaining=5, sources=None):
     """Checkpoint completed tools and close unstarted calls before asking a human."""
     from langchain_core.messages import ToolMessage
 
@@ -139,6 +139,9 @@ def pause_after_tool(raw, agent, messages, response, results, call, *, remaining
                 "agent_id": str(agent.id),
                 "messages": serialize_messages(checkpoint),
                 "remaining_iterations": remaining,
+                # Carry the citations already gathered so the resumed turn does
+                # not lose knowledge/memory provenance.
+                **({"sources": [dict(item) for item in sources]} if sources else {}),
             },
         )
 

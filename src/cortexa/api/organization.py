@@ -9,7 +9,7 @@ from cortexa.api.deps import get_db
 from cortexa.db.models import Workspace
 from cortexa.organization.models import MemberProfile, OrgUnit
 from cortexa.organization.schemas import ProfileInput, UnitInput
-from cortexa.organization.service import directory
+from cortexa.organization.service import directory, supervisor_for
 from cortexa.security.access import require
 from cortexa.security.api import audit
 from cortexa.security.models import Membership, User
@@ -86,6 +86,13 @@ async def list_units(db: Db):
 @router.get("/members")
 async def list_members(db: Db):
     return await directory(db)
+
+
+@router.get("/members/{user_id}/supervisor")
+async def member_supervisor(user_id: uuid.UUID, db: Db):
+    """Preview the reviewer chosen by the supervisor rule for one assignee."""
+    actor()
+    return await supervisor_for(db, user_id)
 
 
 @router.post("/units", status_code=201)

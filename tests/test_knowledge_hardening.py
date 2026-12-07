@@ -9,7 +9,7 @@ import pytest
 from fastapi import BackgroundTasks, FastAPI, HTTPException
 from fastapi.testclient import TestClient
 from cortexa.api import knowledge
-from cortexa.api import agents
+from cortexa.agents.knowledge import retrieve_knowledge
 from cortexa.api.schemas import DocumentContentUpdate, KnowledgeBaseStatusUpdate
 from cortexa.data import doc_storage, document_preview as previews
 from cortexa.rag import summary
@@ -35,11 +35,12 @@ def test_partial_summary_hit_does_not_hide_body_hit(monkeypatch):
     assert sources[0]['matched_count'] == 2
 
 
-def test_generic_documents_not_capped_at_two_or_five(monkeypatch):
+def test_generic_documents_are_bounded_by_the_candidate_budget(monkeypatch):
+    from cortexa.rag.evidence import MAX_CANDIDATES
+
     docs = [document(f'政策{i}.txt', '年度返利政策条款') for i in range(12)]
     _, sources = run_retrieval(monkeypatch, docs, '年度返利政策')
-    assert len(sources) == 10
-    assert sources[0]['matched_count'] == 12
+    assert len(sources) == MAX_CANDIDATES
     assert sources[0]['truncated'] is True
 
 
@@ -184,14 +185,14 @@ def test_knowledge_base_status_schema_accepts_only_toggle_values():
         KnowledgeBaseStatusUpdate(status='archived')
 
 
-def test_agent_keyword_fallback_excludes_disabled_knowledge_bases():
+def test_knowledge_scope_excludes_disabled_knowledge_bases():
     db = AsyncMock()
     db.execute.return_value = Mock(scalars=lambda: Mock(all=lambda: []))
-    agent = SimpleNamespace(knowledge_base_ids=[str(uuid.uuid4())])
+    agent = SimpleNamespace(id=uuid.uuid4(), workspace_id=uuid.uuid4(), knowledge_base_ids=[str(uuid.uuid4())])
 
-    result = asyncio.run(agents._fallback_keyword_retrieval(agent, {'query': '政策'}, db))
+    result = asyncio.run(retrieve_knowledge(agent, '政策', db))
 
-    assert result == ''
+    assert 'Evidence Insufficient' in result
     statement = str(db.execute.await_args.args[0])
     assert 'JOIN t_knowledge_bases' in statement
     assert 't_knowledge_bases.status = :status_1' in statement

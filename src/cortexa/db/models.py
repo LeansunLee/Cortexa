@@ -13,11 +13,6 @@ SQLAlchemy 数据库模型定义
 - t_documents: 文档，知识库中的具体文档
 - t_rules: 规则库，定义行为约束和边界
 - t_tools: 工具，可被智能体调用的外部工具
-- t_workflows: 工作流，定义多智能体协作流程
-- t_workflow_nodes: 工作流节点，工作流中的单个步骤
-- t_workflow_edges: 工作流边，节点之间的连接关系
-- t_tasks: 任务，需要执行的具体工作
-- t_task_runs: 任务运行记录，追踪任务执行过程
 - t_conversations: 对话，用户与智能体的会话
 - t_conversation_messages: 对话消息，会话中的单条消息
 - t_memories: 记忆，智能体的短期/长期记忆
@@ -140,14 +135,6 @@ class Workspace(Base):
     tools: Mapped[list["Tool"]] = relationship(
         back_populates="workspace", cascade="all, delete-orphan"
     )
-    # 关系：一个工作空间包含多个工作流
-    workflows: Mapped[list["Workflow"]] = relationship(
-        back_populates="workspace", cascade="all, delete-orphan"
-    )
-    # 关系：一个工作空间包含多个任务
-    tasks: Mapped[list["Task"]] = relationship(
-        back_populates="workspace", cascade="all, delete-orphan"
-    )
     # 关系：一个工作空间包含多个对话
     conversations: Mapped[list["Conversation"]] = relationship(
         back_populates="workspace", cascade="all, delete-orphan"
@@ -180,7 +167,7 @@ class Agent(Base):
     智能体表 - AI 数字员工的核心配置
 
     智能体是一个具有明确角色、职责、能力边界的 AI 实体。
-    它可以被 Workflow 调度，可以调用 Knowledge 和 Tool，
+    它可以调用 Knowledge 和 Tool，
     具有标准的输入输出接口。
 
     核心概念：
@@ -368,9 +355,6 @@ class Agent(Base):
     memories: Mapped[list["Memory"]] = relationship(
         back_populates="agent", foreign_keys="Memory.agent_id",
         primaryjoin="Agent.id == Memory.agent_id", passive_deletes="all",
-    )
-    tasks: Mapped[list["Task"]] = relationship(
-        back_populates="agent"
     )
     runs: Mapped[list["AgentRun"]] = relationship(
         back_populates="agent", cascade="all, delete-orphan"
@@ -992,306 +976,6 @@ class Skill(Base):
 
 
 # =============================================================================
-# 工作流 (Workflow)
-# =============================================================================
-class Workflow(Base):
-    """
-    工作流表 - 定义多智能体协作流程
-    """
-    __table_args__ = {'comment': '工作流表 - 定义多智能体协作流程，包含节点和边'}
-    """
-    工作流表 - 定义多智能体协作流程
-
-    工作流定义了多个智能体如何协同完成任务。
-    包含节点（步骤）和边（连接关系）。
-    """
-    __tablename__ = "t_workflows"
-
-    id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), primary_key=True, default=_uuid,
-        comment="工作流唯一标识符"
-    )
-    workspace_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("t_workspaces.id"), nullable=False,
-        comment="所属工作空间 ID"
-    )
-    name: Mapped[str] = mapped_column(
-        String(255), nullable=False,
-        comment="工作流名称"
-    )
-    description: Mapped[str | None] = mapped_column(
-        Text, nullable=True,
-        comment="工作流描述"
-    )
-    status: Mapped[str] = mapped_column(
-        String(32), default="draft",
-        comment="状态：draft(草稿), active(已发布), disabled(已禁用)"
-    )
-    config: Mapped[dict] = mapped_column(
-        JSON, default=dict,
-        comment="工作流配置，如超时时间、重试策略等"
-    )
-    created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=func.now(),
-        comment="创建时间"
-    )
-    updated_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=func.now(), onupdate=_utcnow,
-        comment="最后更新时间"
-    )
-
-    workspace: Mapped["Workspace"] = relationship(
-        back_populates="workflows"
-    )
-    nodes: Mapped[list["WorkflowNode"]] = relationship(
-        back_populates="workflow", cascade="all, delete-orphan"
-    )
-    edges: Mapped[list["WorkflowEdge"]] = relationship(
-        back_populates="workflow", cascade="all, delete-orphan"
-    )
-    runs: Mapped[list["TaskRun"]] = relationship(
-        back_populates="workflow"
-    )
-
-
-# =============================================================================
-# 工作流节点 (WorkflowNode)
-# =============================================================================
-class WorkflowNode(Base):
-    """
-    工作流节点表 - 工作流中的单个步骤
-    """
-    __table_args__ = {'comment': '工作流节点表 - 工作流中的单个步骤，通常对应一个智能体或处理逻辑'}
-    """
-    工作流节点表 - 工作流中的单个步骤
-
-    每个节点通常对应一个智能体或处理逻辑。
-    """
-    __tablename__ = "t_workflow_nodes"
-
-    id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), primary_key=True, default=_uuid,
-        comment="节点唯一标识符"
-    )
-    workflow_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("t_workflows.id"), nullable=False,
-        comment="所属工作流 ID"
-    )
-    agent_id: Mapped[uuid.UUID | None] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("t_agents.id"), nullable=True,
-        comment="关联的智能体 ID（如果是智能体节点）"
-    )
-    name: Mapped[str] = mapped_column(
-        String(255), nullable=False,
-        comment="节点名称"
-    )
-    type: Mapped[str] = mapped_column(
-        String(32), default="agent",
-        comment="类型：agent(智能体), condition(条件), transform(转换)"
-    )
-    config: Mapped[dict] = mapped_column(
-        JSON, default=dict,
-        comment="节点配置"
-    )
-    position_x: Mapped[float] = mapped_column(
-        Float, default=0,
-        comment="画布 X 坐标（用于可视化编辑）"
-    )
-    position_y: Mapped[float] = mapped_column(
-        Float, default=0,
-        comment="画布 Y 坐标（用于可视化编辑）"
-    )
-    created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=func.now(),
-        comment="创建时间"
-    )
-
-    workflow: Mapped["Workflow"] = relationship(
-        back_populates="nodes"
-    )
-
-
-# =============================================================================
-# 工作流边 (WorkflowEdge)
-# =============================================================================
-class WorkflowEdge(Base):
-    """
-    工作流边表 - 节点之间的连接关系
-    """
-    __table_args__ = {'comment': '工作流边表 - 节点之间的连接关系，定义数据如何流动'}
-    """
-    工作流边表 - 节点之间的连接关系
-
-    定义数据如何在节点之间流动。
-    """
-    __tablename__ = "t_workflow_edges"
-
-    id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), primary_key=True, default=_uuid,
-        comment="边唯一标识符"
-    )
-    workflow_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("t_workflows.id"), nullable=False,
-        comment="所属工作流 ID"
-    )
-    source_node_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), nullable=False,
-        comment="源节点 ID"
-    )
-    target_node_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), nullable=False,
-        comment="目标节点 ID"
-    )
-    source_output: Mapped[str | None] = mapped_column(
-        String(255), nullable=True,
-        comment="源节点的输出字段名"
-    )
-    target_input: Mapped[str | None] = mapped_column(
-        String(255), nullable=True,
-        comment="目标节点的输入字段名"
-    )
-    created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=func.now(),
-        comment="创建时间"
-    )
-
-    workflow: Mapped["Workflow"] = relationship(
-        back_populates="edges"
-    )
-
-
-# =============================================================================
-# 任务 (Task)
-# =============================================================================
-class Task(Base):
-    """
-    任务表 - 需要执行的具体工作
-    """
-    __table_args__ = {'comment': '任务表 - 需要执行的具体工作，是对智能体的具体调用请求'}
-    """
-    任务表 - 需要执行的具体工作
-
-    任务是对智能体的具体调用请求。
-    """
-    __tablename__ = "t_tasks"
-
-    owner_user_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("t_users.id"), nullable=True, index=True)
-
-    id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), primary_key=True, default=_uuid,
-        comment="任务唯一标识符"
-    )
-    workspace_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("t_workspaces.id"), nullable=False,
-        comment="所属工作空间 ID"
-    )
-    agent_id: Mapped[uuid.UUID | None] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("t_agents.id"), nullable=True,
-        comment="执行的智能体 ID"
-    )
-    name: Mapped[str] = mapped_column(
-        String(255), nullable=False,
-        comment="任务名称"
-    )
-    description: Mapped[str | None] = mapped_column(
-        Text, nullable=True,
-        comment="任务描述"
-    )
-    status: Mapped[str] = mapped_column(
-        String(32), default="pending",
-        comment="状态：pending(待处理), running(运行中), completed(已完成), failed(失败)"
-    )
-    input_data: Mapped[dict] = mapped_column(
-        JSON, default=dict,
-        comment="输入数据"
-    )
-    output_data: Mapped[dict] = mapped_column(
-        JSON, default=dict,
-        comment="输出结果"
-    )
-    created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=func.now(),
-        comment="创建时间"
-    )
-    updated_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=func.now(), onupdate=_utcnow,
-        comment="最后更新时间"
-    )
-
-    workspace: Mapped["Workspace"] = relationship(
-        back_populates="tasks"
-    )
-    agent: Mapped["Agent"] = relationship(
-        back_populates="tasks"
-    )
-    runs: Mapped[list["TaskRun"]] = relationship(
-        back_populates="task", cascade="all, delete-orphan"
-    )
-
-
-# =============================================================================
-# 任务运行记录 (TaskRun)
-# =============================================================================
-class TaskRun(Base):
-    """
-    任务运行记录表 - 追踪任务执行过程
-    """
-    __table_args__ = {'comment': '任务运行记录表 - 追踪任务的每次执行，包括工作流执行'}
-    """
-    任务运行记录表 - 追踪任务执行过程
-
-    记录任务的每次执行，包括工作流执行。
-    """
-    __tablename__ = "t_task_runs"
-
-    owner_user_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("t_users.id"), nullable=True, index=True)
-
-    id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), primary_key=True, default=_uuid,
-        comment="运行记录唯一标识符"
-    )
-    task_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("t_tasks.id"), nullable=False,
-        comment="所属任务 ID"
-    )
-    workflow_id: Mapped[uuid.UUID | None] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("t_workflows.id"), nullable=True,
-        comment="执行的工作流 ID（如果是工作流任务）"
-    )
-    status: Mapped[str] = mapped_column(
-        String(32), default="running",
-        comment="状态：running(运行中), completed(已完成), failed(失败)"
-    )
-    input_data: Mapped[dict] = mapped_column(
-        JSON, default=dict,
-        comment="输入数据"
-    )
-    output_data: Mapped[dict] = mapped_column(
-        JSON, default=dict,
-        comment="输出结果"
-    )
-    error_message: Mapped[str | None] = mapped_column(
-        Text, nullable=True,
-        comment="错误信息"
-    )
-    started_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=func.now(),
-        comment="开始时间"
-    )
-    completed_at: Mapped[datetime | None] = mapped_column(
-        DateTime(timezone=True), nullable=True,
-        comment="完成时间"
-    )
-
-    task: Mapped["Task"] = relationship(
-        back_populates="runs"
-    )
-    workflow: Mapped["Workflow"] = relationship(
-        back_populates="runs"
-    )
-
-
-# =============================================================================
 # 对话 (Conversation)
 # =============================================================================
 class Conversation(Base):
@@ -1881,7 +1565,7 @@ class DataQuery(Base):
     )
     source: Mapped[str | None] = mapped_column(
         String(64), nullable=True,
-        comment="调用来源：agent_runtime, meeting, conversation, manual"
+        comment="调用来源：agent_runtime, conversation, automation, manual"
     )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(),

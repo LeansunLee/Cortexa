@@ -103,7 +103,7 @@
             <button type="button" class="icon" aria-label="关闭" :disabled="editorBusy" @click="closeEditor"><X :size="18" /></button>
           </div>
           <label v-if="!['move-docs', 'move-resources', 'move-folder'].includes(editor.type)" class="editor-field">
-            名称 <LlmContextHint v-if="editor.type === 'rename-doc'" text="文档名会作为检索结果标题注入 LLM 提示词，并显示在回答的引用来源中；建议使用能概括内容的业务名。" />
+            <span class="field-label">名称 <LlmContextHint v-if="editor.type === 'rename-doc'" text="文档名会作为检索结果标题注入 LLM 提示词，并显示在回答的引用来源中；建议使用能概括内容的业务名。" /></span>
             <input v-model="editor.value" class="form-input" :placeholder="editor.type === 'create-folder' ? '请输入文件夹名称' : '请输入名称'" :readonly="editor.type === 'move-doc'" :disabled="editorBusy" maxlength="200" required />
           </label>
           <label v-if="editor.type === 'edit-kb'" class="editor-field">
@@ -258,19 +258,23 @@ const typeClass = name => { const ext = extension(name); return ['PDF'].includes
 const toast = (message, type = 'success') => window.dispatchEvent(new CustomEvent('toast', { detail: { message, type } }))
 function copyResourcePath() { return copyPath(copiedPath.value, '可读路径和 API 路径已复制') }
 function copyDocumentPath(doc) { return copyPath(documentPath(doc), '文件完整路径已复制') }
+// Async Clipboard API can still reject in a secure context (permission policy,
+// focus/activation loss); always fall back to execCommand and trust its boolean.
 async function copyPath(value, message) {
+  if (navigator.clipboard && window.isSecureContext) {
+    try { await navigator.clipboard.writeText(value); toast(message); return } catch (e) { console.warn('Clipboard API rejected, falling back to execCommand:', e) }
+  }
   try {
-    if (navigator.clipboard && window.isSecureContext) await navigator.clipboard.writeText(value)
-    else {
-      const input = document.createElement('textarea')
-      input.value = value; input.setAttribute('readonly', ''); input.style.position = 'fixed'; input.style.opacity = '0'
-      document.body.appendChild(input); input.select()
-      let copied
-      try { copied = document.execCommand('copy') } finally { input.remove() }
-      if (!copied) throw new Error('copy failed')
-    }
+    const input = document.createElement('textarea')
+    input.value = value; input.setAttribute('readonly', ''); input.style.cssText = 'position:fixed;top:0;left:-9999px;opacity:0;'
+    const active = document.activeElement
+    document.body.appendChild(input); input.select(); input.setSelectionRange(0, value.length)
+    let copied
+    try { copied = document.execCommand('copy') } finally { input.remove() }
+    active?.focus?.()
+    if (!copied) throw new Error('copy failed')
     toast(message)
-  } catch { toast('复制路径失败，请重试', 'error') }
+  } catch (e) { console.warn('execCommand copy failed:', e); toast('复制路径失败，请重试', 'error') }
 }
 function toggleMenu(type, id) { moreOpen.value = moreOpen.value?.type === type && moreOpen.value.id === id ? null : { type, id } }
 function isMenuOpen(type, id) { return moreOpen.value?.type === type && moreOpen.value.id === id }

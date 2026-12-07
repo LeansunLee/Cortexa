@@ -111,7 +111,15 @@ async def event(db, w, action, data=None):
 async def create(db, payload, source=None):
     a = actor()
     data = payload.model_dump()
-    data["reviewer_id"] = data["reviewer_id"] or a.user_id
+    reviewer_mode = data.pop("reviewer_mode", "user")
+    supervisor = None
+    if reviewer_mode == "supervisor":
+        from cortexa.organization.service import supervisor_for
+
+        supervisor = await supervisor_for(db, data["assignee_id"])
+        data["reviewer_id"] = supervisor["reviewer_id"]
+    else:
+        data["reviewer_id"] = data["reviewer_id"] or a.user_id
     await validate_people(db, data)
     # Agent assignment is reserved and awaits a future runtime; never pretend execution started.
     w = Work(
@@ -123,7 +131,14 @@ async def create(db, payload, source=None):
     )
     db.add(w)
     await db.flush()
-    await event(db, w, "created")
+    created_meta = {"reviewer_mode": reviewer_mode}
+    if supervisor:
+        created_meta["reviewer_source"] = {
+            "self_review": supervisor["self_review"],
+            "department": supervisor["department_name"],
+            "reason": supervisor["reason"],
+        }
+    await event(db, w, "created", created_meta)
     await event(db, w, "dispatched", {"assignee_type": w.assignee_type, "assignee_id": str(w.assignee_id)})
     if w.project_id:
         from cortexa.projects.service import get, activity
@@ -172,7 +187,7 @@ async def output(db, w):
         data[field + "_name"] = names.get(
             getattr(w, field + "_id"), "Agent（待接入执行）" if field == "assignee" else "已停用成员"
         )
-    if w.source_id:
+    if w.source_id and w.source_type == "conversation":
         from cortexa.db.models import Conversation
 
         conv = (

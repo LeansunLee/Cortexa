@@ -23,7 +23,18 @@ def plan_retrieval(query, recent_messages=None):
     if re.search(r"不要联网|无需联网|不用联网|禁止联网|不要搜索|不用搜索", text):
         web = False
     internal = bool(re.search(r"内部|知识库|公司政策|销售政策|制度|文档|资料库", text))
-    reuse = bool(re.search(r"^(?:谢谢|好的|明白|你好|收到|继续[。！!]?\s*$|(?:请)?(?:把|将)?(?:上面|上述|刚才|这段|已有|以上).*(?:总结|改写|翻译|整理|缩短|润色)|(?:请)?(?:改写|翻译|润色|总结一下))", text))
+    context_summary = re.fullmatch(
+        r"(?:请)?(?:帮我)?总结(?:一下)?\s*"
+        r"(?:上文|前文|(?:我们)?(?:上面|上述|刚才|这段|已有|以上)(?:聊的|讨论的|的)?"
+        r"(?:内容|对话|聊天|讨论|回复|回答|结果|记录|文字|文本|话)?)?[。！!？?]*",
+        text,
+    )
+    reuse = context_summary or re.search(
+        r"^(?:谢谢|好的|明白|你好|收到|继续[。！!]?\s*$|"
+        r"(?:请)?(?:把|将)?(?:上面|上述|刚才|这段|已有|以上).*(?:总结|改写|翻译|整理|缩短|润色)|"
+        r"(?:请)?(?:改写|翻译|润色))",
+        text,
+    )
     refresh = bool(re.search(r"重新查询|刷新|最新|重新检索", text))
     if reuse and not refresh and not web:
         return RetrievalPlan()
@@ -32,12 +43,6 @@ def plan_retrieval(query, recent_messages=None):
     if not text:
         return RetrievalPlan()
     return RetrievalPlan(knowledge=True, memory=True, reason="检索相关知识与记忆")
-
-
-def parse_knowledge_query(query, documents=()):
-    """Reuse the planner entry point for deterministic knowledge constraints."""
-    from cortexa.rag.relevance import analyze_query
-    return analyze_query(query, documents)
 
 
 def select_capabilities(items, query=None):

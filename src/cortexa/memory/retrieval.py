@@ -83,7 +83,13 @@ def format_context(memories):
     return "\n\n".join(output)
 
 
-async def retrieve(db, agent_id, query, *, top_k=None, at=None):
+async def retrieve(db, agent_id, query, *, top_k=None, at=None, overview=False):
+    """Search or inventory the agent's memories.
+
+    ``overview=True`` lists the current active inventory by importance and
+    recency instead of matching query terms — meta questions ("你记得什么")
+    can never produce content terms, so the model selects this mode itself.
+    """
     started = time.monotonic()
     agent = await agent_access(db, agent_id)
     cfg = config(agent)
@@ -91,6 +97,9 @@ async def retrieve(db, agent_id, query, *, top_k=None, at=None):
     k = min(top_k or cfg.top_k, cfg.top_k, 10)
     words = terms(query)[:32]
     start, end, historical = time_window(query, at)
+    if overview:
+        # Inventory reflects the current active state, never a historical window.
+        historical = False
     trace = {
         "version": POLICY_VERSION,
         "agent_id": str(agent.id),
@@ -108,11 +117,11 @@ async def retrieve(db, agent_id, query, *, top_k=None, at=None):
         "injected_ids": [],
     }
     last_trace.set(trace)
-    if not words:
+    if not words and not overview:
         trace["skip_reason"] = "no_relevance_signal"
         return RetrievalResult([], trace)
     lexical = sum(cast(Memory.search_terms.has_key(word), Integer) for word in words)
-    match = Memory.search_terms.op("?|")(cast(words, ARRAY(Text)))
+    match = Memory.search_terms.op("?|")(cast(words, ARRAY(Text))) if words else None
     from sqlalchemy.dialects.postgresql import JSONB
 
     metadata = cast(Memory.metadata_json, JSONB)
@@ -145,21 +154,43 @@ async def retrieve(db, agent_id, query, *, top_k=None, at=None):
     all_candidates = []
     # Category channels prevent focus/new events from consuming the whole candidate pool.
     share = max(1, cfg.candidate_limit // 3)
-    for category in ("semantic", "episodic", "focus"):
-        rows = await db.scalars(
-            select(Memory)
-            .where(
-                Memory.workspace_id == agent.workspace_id,
-                Memory.agent_id == agent.id,
-                Memory.type == category,
-                Memory.status.in_(["active", "superseded", "expired"]),
-                match,
-                *eligible,
+    if match is not None and not overview:
+        for category in ("semantic", "episodic", "focus"):
+            rows = await db.scalars(
+                select(Memory)
+                .where(
+                    Memory.workspace_id == agent.workspace_id,
+                    Memory.agent_id == agent.id,
+                    Memory.type == category,
+                    Memory.status.in_(["active", "superseded", "expired"]),
+                    match,
+                    *eligible,
+                )
+                .order_by(lexical.desc(), Memory.id)
+                .limit(share)
             )
-            .order_by(lexical.desc(), Memory.id)
-            .limit(share)
-        )
-        all_candidates.extend(rows.all())
+            all_candidates.extend(rows.all())
+    elif overview:
+        # Ranked inventory of what the agent currently holds; search-mode stays a
+        # pure relevance lookup and still reports EMPTY when nothing matches.
+        all_candidates = (
+            await db.scalars(
+                select(Memory)
+                .where(
+                    Memory.workspace_id == agent.workspace_id,
+                    Memory.agent_id == agent.id,
+                    *eligible,
+                    or_(
+                        Memory.subject_type.is_(None) | (Memory.subject_type != "user"),
+                        Memory.memory_kind.is_(None) | (Memory.memory_kind != "preference"),
+                        Memory.subject_id == str(a.user_id),
+                    ),
+                )
+                .order_by(Memory.importance.desc(), Memory.updated_at.desc(), Memory.id)
+                .limit(k)
+            )
+        ).all()
+        trace["mode"] = "overview"
     scored = []
     counts = Counter()
     for m in all_candidates:
@@ -173,7 +204,9 @@ async def retrieve(db, agent_id, query, *, top_k=None, at=None):
             reason = "different_user_subject"
         rel = relevance(words, m)
         threshold = relevance_threshold(cfg, m)
-        if rel < threshold:
+        # Overview rows skip the query-overlap gate; eligibility filters above
+        # already scoped them, and the injected text is labeled as an inventory.
+        if rel < threshold and not overview:
             reason = reason or "relevance"
         c = min(m.confidence, 0.5) if (m.metadata_json or {}).get("legacy_uncalibrated") else m.confidence
         subject = (
@@ -202,6 +235,7 @@ async def retrieve(db, agent_id, query, *, top_k=None, at=None):
             "importance": m.importance,
             "relevance": round(rel, 3),
             "threshold": round(threshold, 3),
+            "overview": overview,
             "focus_boost": boost,
             "final_score": round(score, 3),
             "conflict": m.has_conflict,

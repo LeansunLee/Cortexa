@@ -313,6 +313,44 @@ def test_large_knowledge_view_selects_complete_sources():
     assert len(json.dumps(view, ensure_ascii=False).encode()) <= 6000
 
 
+def test_knowledge_projection_keeps_covered_requirements_and_flags_omissions():
+    adapter = CapabilityAdapter(
+        CapabilityDescriptor(id="kb", workspace_id="ws", type=CapabilityType.KNOWLEDGE, name="kb")
+    )
+    evidence = [
+        {
+            "document_id": "a", "name": "A", "description": "短片段", "evidence_grade": "DIRECT",
+            "supported_claims": [{"requirement": "期限", "quote": "五天"}],
+        },
+        {
+            "document_id": "b", "name": "B", "description": "长片段" * 600, "evidence_grade": "DIRECT",
+            "supported_claims": [{"requirement": "审批人", "quote": "主管"}],
+        },
+    ]
+    observation = adapter.observe(
+        "检索结果", "action", evidence=evidence,
+        metadata={"evidence_status": "DIRECT_AVAILABLE", "missing_requirements": []},
+    )
+    result = InvocationResult(observation, "检索结果" * 1000, "检索结果")
+    view = json.loads(model_result_text(result, max_bytes=900))
+    assert view["evidence_status"] == "EVIDENCE_INSUFFICIENT"
+    assert view["missing_requirements"] == ["审批人"]
+    assert view["selected_sources"][0]["document_id"] == "a"
+
+
+def test_knowledge_projection_preserves_unverified_status():
+    adapter = CapabilityAdapter(
+        CapabilityDescriptor(id="kb", workspace_id="ws", type=CapabilityType.KNOWLEDGE, name="kb")
+    )
+    observation = adapter.observe(
+        "检索结果", "action", evidence=[{"document_id": "a", "description": "片段"}],
+        metadata={"evidence_status": "EVIDENCE_UNVERIFIED"},
+    )
+    result = InvocationResult(observation, "检索结果" * 1000, "检索结果")
+    view = json.loads(model_result_text(result, max_bytes=120))
+    assert view["evidence_status"] == "EVIDENCE_UNVERIFIED"
+
+
 def test_agent_view_keeps_child_answer_when_sources_are_large():
     adapter = CapabilityAdapter(
         CapabilityDescriptor(id="agent", workspace_id="ws", type=CapabilityType.AGENT, name="agent")

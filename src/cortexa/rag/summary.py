@@ -1,8 +1,7 @@
 """LLM-generated document summaries for knowledge base retrieval.
 
 The database stores a retrieval-oriented summary in ``Document.content``
-while the full text stays on the filesystem. Retrieval first locates
-documents by summary, then extracts passages from the full text.
+while the full text stays on the filesystem.
 """
 
 from __future__ import annotations
@@ -10,8 +9,7 @@ from cortexa.usage.context import usage_action, annotate_usage
 
 import asyncio
 
-# Keep the LLM input bounded: head plus tail covers manuals whose
-# beginning is a table of contents and whose tail holds appendices.
+# Keep both ends of long documents within the input budget.
 SUMMARY_MAX_INPUT_CHARS = 10000
 SUMMARY_TAIL_CHARS = 2000
 SUMMARY_TIMEOUT_SECONDS = 60
@@ -23,7 +21,7 @@ DOC_SUMMARY_PROMPT = """你是知识库摘要助手。请为下面的文档生�
 要求：
 1. 直接输出摘要正文，不要标题、前言、解释或"摘要："等前缀。
 2. 概括文档的主题和主要内容要点，覆盖文档的主要章节或主题。
-3. 必须保留文中出现的关键检索词：产品名称、具体型号（含数字，如"金吉拉250""灰石300"）、部件与参数名称、政策/流程名称、重要的数字结论。
+3. 保留原文中的专有名称、标识符、版本、概念名称、重要数值和适用条件。
 4. 长度控制在 300 字以内。
 5. 只概括文档中真实存在的内容，不得编造；专有名词保持原文。
 

@@ -29,7 +29,7 @@ def model_result_text(result, *, max_bytes: int = 6000) -> str:
     }
     if observation.source_type == "KNOWLEDGE":
         view["evidence_status"] = observation.metadata.get("evidence_status", "UNKNOWN")
-        view["evidence_rule"] = "只有 DIRECT 支持其明确覆盖的目标事实；RELATED/BACKGROUND 仅用于标注的参考用途。"
+        view["evidence_rule"] = "只以 DIRECT 片段支持其明确覆盖的事项。"
     raw = result.archive
     if observation.source_type == "DATA" and isinstance(raw, dict) and isinstance(raw.get("data"), list):
         rows = raw["data"]
@@ -89,10 +89,20 @@ def model_result_text(result, *, max_bytes: int = 6000) -> str:
                 view["omitted_sources"] += 1
                 continue
 
-    if observation.source_type == "KNOWLEDGE" and not any(
-        s.get("evidence_grade") == "DIRECT" for s in view.get("selected_sources", [])
-    ):
-        view["evidence_status"] = "EVIDENCE_INSUFFICIENT"
+    if observation.source_type == "KNOWLEDGE" and view["evidence_status"] != "EVIDENCE_UNVERIFIED":
+        direct_sources = [s for s in view["selected_sources"] if s.get("evidence_grade") == "DIRECT"]
+        selected = {claim["requirement"] for s in direct_sources for claim in s.get("supported_claims", [])}
+        covered = {
+            claim["requirement"] for s in observation.evidence if s.get("evidence_grade") == "DIRECT"
+            for claim in s.get("supported_claims", [])
+        }
+        missing = set(observation.metadata.get("missing_requirements", [])) | (covered - selected)
+        if missing or not direct_sources:
+            view["evidence_status"] = "EVIDENCE_INSUFFICIENT"
+        if missing:
+            view["missing_requirements"] = sorted(missing)
+            if len(_encode(view).encode("utf-8")) > max_bytes:
+                view.pop("missing_requirements")
     encoded = _encode(view)
     if len(encoded.encode("utf-8")) <= max_bytes:
         return encoded
@@ -105,6 +115,10 @@ def model_result_text(result, *, max_bytes: int = 6000) -> str:
             "status": str(observation.status),
             "projection": "metadata_only",
             "original_bytes": original_bytes,
-            **({"evidence_status": "EVIDENCE_INSUFFICIENT"} if observation.source_type == "KNOWLEDGE" else {}),
+            **({"evidence_status": (
+                "EVIDENCE_UNVERIFIED"
+                if observation.metadata.get("evidence_status") == "EVIDENCE_UNVERIFIED"
+                else "EVIDENCE_INSUFFICIENT"
+            )} if observation.source_type == "KNOWLEDGE" else {}),
         }
     )

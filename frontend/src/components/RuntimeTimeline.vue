@@ -1,9 +1,15 @@
 <template>
-  <details class="runtime-timeline" :open="live">
+  <details class="runtime-timeline">
     <summary class="flow-header">
-      <span class="flow-title"><Activity :size="16" /> {{ live ? '执行过程' : '执行记录' }}</span>
-      <span class="flow-count">{{ steps.length }} 个步骤</span>
-      <span class="flow-total">{{ reported.length ? `已报告 ${number(total)} Token` : live ? 'Token 等待返回' : '供应商未提供 Token 用量' }}</span>
+      <span class="flow-header-main">
+        <span class="flow-title"><Activity :size="16" /> {{ live ? '执行过程' : '执行记录' }}</span>
+        <span class="flow-count">{{ steps.length }} 个步骤</span>
+        <span class="flow-total">{{ reported.length ? `已报告 ${number(total)} Token` : live ? 'Token 等待返回' : '供应商未提供 Token 用量' }}</span>
+      </span>
+      <span v-if="latestStep" :class="['flow-latest', latestOutcome]">
+        <span class="flow-latest-node"><Loader v-if="latestOutcome === 'running'" :size="12" class="flow-spinner" /><AlertCircle v-else-if="latestOutcome === 'error'" :size="12" /><Check v-else :size="12" /></span>
+        <span class="flow-latest-text">{{ latestStep.message }}</span>
+      </span>
     </summary>
     <div class="flow-body">
       <div v-if="goal" class="flow-goal"><Target :size="16" /><div><span class="flow-label">本次目标</span><p>{{ goal }}</p></div></div>
@@ -27,7 +33,7 @@
             <div class="flow-step-title"><button v-if="hasData(step)" class="flow-data-btn" title="点击查看查询返回的数据" @click="dataModal = normalizeData(step)"><span>{{ step.message }}</span><Table :size="13" /><small>查看数据</small></button><span v-else>{{ step.message }}</span>
               <DataResultTag v-if="step.tool && !hasData(step) && (step.data_result || /返回 \d+ 条数据；状态/.test(step.message || ''))" :action-id="step.tool" :conversation-id="conversationId" /><PromptTag v-for="prompt in canInspectPrompts ? step.prompts || [] : []" :key="prompt.id" :prompt="prompt" :conversation-id="conversationId" /><small v-if="step.usage?.token_count != null">{{ number(step.usage.token_count) }} Token</small></div>
             <div v-if="step.sources?.length" class="flow-sources">
-              <button v-for="(source, i) in documents(step.sources)" :key="i" @click="$emit('source', source)" :title="[source.name || source.title, source.purpose].filter(Boolean).join(' · ')"><FileText :size="13" /><span>{{ source.name || source.title || (source.type === 'memory' ? '记忆来源' : '参考来源') }}</span><small v-if="source.evidence_grade">{{ { DIRECT:'直接证据', RELATED:'相关参考', BACKGROUND:'背景资料' }[source.evidence_grade] || source.evidence_grade }}</small></button>
+              <button v-for="(source, i) in documents(step.sources)" :key="i" @click="$emit('source', source)" :title="[source.name || source.title, source.purpose].filter(Boolean).join(' · ')"><FileText :size="13" /><span>{{ source.name || source.title || (source.type === 'memory' ? '记忆来源' : '参考来源') }}</span><small v-if="source.evidence_grade">{{ { DIRECT:'直接证据', RELATED:'相关参考', BACKGROUND:'背景资料', UNVERIFIED:'未判定' }[source.evidence_grade] || source.evidence_grade }}</small></button>
             </div>
             <details v-if="step.draft" class="flow-draft" :open="live && index === steps.length - 1">
               <summary><MessageSquare :size="13" /> {{ step.agent_name || 'Agent' }} · {{ live ? '实时回复草稿' : '回复摘录' }}</summary>
@@ -95,15 +101,26 @@ const agentUsage = computed(() => {
 })
 const number = value => Number(value || 0).toLocaleString('zh-CN')
 const outcome = (step, index) => stepOutcome(step, index, props.steps, props.live)
+const latestStep = computed(() => props.steps[props.steps.length - 1] || null)
+const latestOutcome = computed(() => latestStep.value ? outcome(latestStep.value, props.steps.length - 1) : '')
 const documents = sources => [...new Map(sources.map((source, i) => [source.memory_id || source.document_id || source.url || `${source.name}:${i}`, source])).values()]
 </script>
 
 <style scoped>
 .runtime-timeline { border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); overflow: hidden; margin-bottom: 12px; }
-.flow-header { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; padding: 14px 18px; cursor: pointer; color: var(--text2); font-size: 12px; }
+.flow-header { padding: 14px 18px; cursor: pointer; color: var(--text2); font-size: 12px; list-style: none; }
+.flow-header::-webkit-details-marker { display: none; }
+.flow-header-main { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
 .flow-title { display: inline-flex; align-items: center; gap: 8px; color: var(--text); font-size: 14px; font-weight: 600; }
 .flow-count { color: var(--text3); }
 .flow-total { margin-left: auto; padding: 4px 9px; border-radius: 20px; background: var(--surface2); font-variant-numeric: tabular-nums; }
+.flow-latest { display: flex; align-items: center; gap: 7px; min-width: 0; margin-top: 7px; color: var(--text3); }
+.flow-latest-node { display: inline-flex; flex-shrink: 0; color: var(--success); }
+.flow-latest.running .flow-latest-node { color: var(--primary); }
+.flow-latest.error .flow-latest-node { color: var(--danger); }
+.flow-latest-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.runtime-timeline[open] .flow-latest { display: none; }
+.flow-header:hover .flow-title { color: var(--primary); }
 .flow-body { padding: 0 18px 18px; }
 .flow-goal { display: flex; gap: 10px; padding: 12px; border-radius: 10px; background: var(--surface2); margin-bottom: 14px; }
 .flow-goal svg { flex-shrink: 0; color: var(--primary); margin-top: 2px; }

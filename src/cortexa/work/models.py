@@ -25,7 +25,7 @@ class Work(Identity, Base):
             "status IN ('draft','pending','todo','in_progress','review','completed','rejected','cancelled')"
         ),
         CheckConstraint("priority IN ('P0','P1','P2','P3')"),
-        CheckConstraint("source_type IN ('manual','conversation','agent_collaboration','workflow')"),
+        CheckConstraint("source_type IN ('manual','conversation','agent_collaboration','workflow','automation')"),
     )
     project_id: Mapped[uuid.UUID | None] = mapped_column(index=True)
     title: Mapped[str] = mapped_column(String(200))

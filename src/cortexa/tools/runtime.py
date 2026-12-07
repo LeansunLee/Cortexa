@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Sequence
 from typing import Any
@@ -21,7 +22,9 @@ DATA_QUERY_GROUNDING_FAILURE_WITH_WEB = (
 
 
 _TEXT_TOOL_CALL_BLOCK_RE = re.compile(
-    r"<tool_call>\s*<function\s*=\s*([A-Za-z0-9_\-\.]+)\s*>(.*?)</function>\s*</tool_call>",
+    # The closing ">" after the function name is optional: Mimo has been
+    # observed emitting "<function=name<parameter=...>" under prompt drift.
+    r"<tool_call>\s*<function\s*=\s*([A-Za-z0-9_\-\.]+)\s*>?(.*?)</function>\s*</tool_call>",
     re.S,
 )
 _TEXT_TOOL_CALL_PARAM_RE = re.compile(
@@ -67,16 +70,16 @@ def grounding_failure_message(tools: Sequence[Any] | None = None) -> str:
 
 
 def promote_text_tool_calls(response: Any, tools: Sequence[Any]):
-    """Upgrade a plain-text tool-call response into structured tool_calls.
+    """Upgrade plain-text tool-call markup into structured tool_calls.
 
-    Returns the response unchanged when it already has structured tool_calls or
-    its content carries no recognizable markup. When the markup names an unknown
-    tool, the markup is stripped and the remaining prose kept as content so raw
-    protocol text never reaches the user.
+    The provider may emit a native call and text-format calls in the same
+    response (observed with Mimo); text calls are merged alongside the native
+    ones instead of being dropped, with exact duplicates of a native call
+    ignored. Unknown tool names stay unpromoted and the markup is stripped so
+    raw protocol text never reaches the user.
     """
     content = getattr(response, "content", None)
-    if getattr(response, "tool_calls", None):
-        return response
+    native = list(getattr(response, "tool_calls", None) or [])
     if isinstance(content, list):
         content = "".join(block if isinstance(block, str) else block.get("text", "") for block in content)
     if not content or _TOOL_CALL_SENTINEL not in content:
@@ -85,13 +88,42 @@ def promote_text_tool_calls(response: Any, tools: Sequence[Any]):
     calls = [call for call in parse_text_tool_calls(content) if call["name"] in known]
     cleaned = strip_text_tool_markup(content)
     if calls:
+        merged = [dict(call) for call in native]
+        seen = {
+            (c["name"], json.dumps(c.get("args") or {}, sort_keys=True, ensure_ascii=False, default=str))
+            for c in merged
+        }
+        taken = {c.get("id") for c in merged}
+        for call in calls:
+            key = (call["name"], json.dumps(call["args"], sort_keys=True, ensure_ascii=False, default=str))
+            if key in seen:
+                continue
+            seen.add(key)
+            call_id = call["id"]
+            while not call_id or call_id in taken:
+                call_id = f"{call['id']}_{len(merged)}"
+            taken.add(call_id)
+            merged.append({"name": call["name"], "args": call["args"], "id": call_id})
+        if native:
+            # Mutate in place so usage_metadata and response_metadata the caller
+            # already accounted for survive the promotion.
+            try:
+                response.tool_calls = merged
+                response.content = ""
+                return response
+            except Exception:
+                pass
         try:
             from langchain_core.messages import AIMessage
 
-            return AIMessage(
-                content="",
-                tool_calls=[{"name": c["name"], "args": c["args"], "id": c["id"]} for c in calls],
-            )
+            return AIMessage(content="", tool_calls=merged)
+        except Exception:
+            pass
+    if native:
+        # Keep the native calls; just stop protocol markup from leaking onward.
+        try:
+            response.content = cleaned
+            return response
         except Exception:
             pass
     try:
@@ -141,17 +173,24 @@ class MarkupGuard:
 
 
 def bind_tools_for_first_response(model: Any, tools: Sequence[Any], required_tools: Sequence[Any]):
-    """Bind tools for the first model turn.
+    """Bind every authorized tool for the first model turn.
 
-    When required_tools are specified, expose only those tools to guide the model
-    toward calling the right one. Does not use tool_choice="required" because
-    some models (e.g. 小米mimo) don't handle forced tool calling well.
+    Retrieval tools are model-selectable, so the first turn must not be narrowed
+    to business tools: doing so would hide knowledge and memory until the model
+    has already answered. Required business grounding is verified before the
+    final answer instead (see ``grounding_nudge_message``).
     """
-    if required_tools:
-        # Expose only matched business tools on the forced turn. Otherwise an
-        # unrelated optional tool could satisfy the provider's requirement.
-        return model.bind_tools([*required_tools, *[tool for tool in tools if tool.name == "ask_user"]])
     return model.bind_tools(list(tools))
+
+
+def grounding_nudge_message(required_tools: Sequence[Any]) -> str:
+    """Prompt asking the model to ground a business-data question before answering."""
+    names = [str(getattr(tool, "name", "") or "") for tool in required_tools if getattr(tool, "name", None)]
+    return (
+        "本轮问题需要可核实的业务数据。请先调用已授权的业务查询工具取得真实结果，"
+        "不要用知识库、记忆、网页或推测代替业务数据；工具返回空结果或报错时如实说明。"
+        "可用查询工具：" + json.dumps(names, ensure_ascii=False)
+    )
 
 
 def called_required_tool(response: Any, required_tools: Sequence[Any]) -> bool:
@@ -212,7 +251,12 @@ def should_require_business_tool(query: str | None, business_tools: Sequence[Any
         r"哪些|哪个|多少家"
     )
     if re.search(strong_pattern, text, re.I):
-        return True
+        # A record/count/list verb alone is not enough: the question must also
+        # touch a topic the data tools actually cover. Meta questions about the
+        # agent itself ("你记住了哪些事情") otherwise hijack the turn into the
+        # data-grounding guard, which replaces a correctly grounded retrieval
+        # answer with a "no query issued" notice.
+        return _mentions_business_topic(text, business_tools)
     # 通用动词：公开信息类问题也会用（"查下最近的新闻"），必须同时命中业务主题
     # 才强制走数据查询，否则不强制。
     weak_pattern = r"查询|查一下|查下|查找|检索|搜索|看一下|看下|看看|给我|帮我看|核实|确认"

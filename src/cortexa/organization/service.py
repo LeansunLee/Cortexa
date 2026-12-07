@@ -2,9 +2,11 @@
 
 import json
 import re
+import uuid
 from collections import Counter
 
 import jieba
+from fastapi import HTTPException
 from sqlalchemy import and_, select
 
 from cortexa.organization.models import MemberProfile, OrgUnit
@@ -53,6 +55,138 @@ def score_member(person, task, completed=(), load=0):
         "reason": reason,
         "score_components": {k: round(v, 2) for k, v in components.items()},
     }
+
+
+async def expand_unit_members(db, unit_ids):
+    """Active members of the selected units and their active descendants.
+
+    Returns ``(members, invalid_units, skipped_members)``. Disabled units and
+    their subtrees are excluded; accounts still in a department but not active
+    are reported as skipped so a batch run can record who was omitted.
+    """
+    ws = actor().workspace_id
+    requested = list(dict.fromkeys(uuid.UUID(str(value)) for value in unit_ids))
+    units = list(await db.scalars(select(OrgUnit).where(OrgUnit.workspace_id == ws)))
+    by_id = {u.id: u for u in units}
+    active = {u.id for u in units if u.status == "active"}
+    children = {}
+    for u in units:
+        if u.id in active and u.parent_id in active:
+            children.setdefault(u.parent_id, []).append(u.id)
+    invalid = [
+        {"unit_id": str(uid), "name": by_id[uid].name if uid in by_id else "已删除部门"}
+        for uid in requested
+        if uid not in active
+    ]
+    closure: set = set()
+    stack = [uid for uid in requested if uid in active]
+    while stack:
+        current = stack.pop()
+        if current in closure:
+            continue
+        closure.add(current)
+        stack.extend(children.get(current, ()))
+    if not closure:
+        return [], invalid, []
+    rows = (
+        await db.execute(
+            select(User.id, User.display_name, User.status, MemberProfile.org_unit_id, OrgUnit.name)
+            .join(Membership, and_(Membership.user_id == User.id, Membership.workspace_id == ws))
+            .join(
+                MemberProfile,
+                and_(MemberProfile.user_id == User.id, MemberProfile.workspace_id == ws),
+            )
+            .join(OrgUnit, and_(OrgUnit.id == MemberProfile.org_unit_id, OrgUnit.workspace_id == ws))
+            .where(
+                MemberProfile.org_unit_id.in_(closure),
+                OrgUnit.status == "active",
+            )
+            .order_by(User.display_name, User.id)
+        )
+    ).all()
+    members = []
+    skipped = []
+    for row in rows:
+        record = {
+            "user_id": row.id,
+            "display_name": row.display_name,
+            "org_unit_id": row.org_unit_id,
+            "org_unit_name": row.name,
+        }
+        if row.status == "active":
+            members.append(record)
+        else:
+            skipped.append({"name": row.display_name, "reason": "账号已停用"})
+    return members, invalid, skipped
+
+
+async def supervisor_for(db, user_id):
+    """Resolve the reviewer for a work assigned to ``user_id``.
+
+    Walk up from the assignee's department, skipping the assignee themselves.
+    Any unusable chain (no department, missing/inactive manager, root reached)
+    falls back to the assignee reviewing their own work.
+    """
+    ws = actor().workspace_id
+    user = await db.get(User, user_id)
+    membership = await db.scalar(
+        select(Membership.id).where(Membership.user_id == user_id, Membership.workspace_id == ws)
+    )
+    if user is None or user.status != "active" or membership is None:
+        raise HTTPException(422, "负责人不是当前空间的有效成员")
+    profile = await db.scalar(
+        select(MemberProfile).where(
+            MemberProfile.workspace_id == ws, MemberProfile.user_id == user_id
+        )
+    )
+    unit_rows = list(await db.scalars(select(OrgUnit).where(OrgUnit.workspace_id == ws)))
+    units = {unit.id: unit for unit in unit_rows}
+    unit = units.get(profile.org_unit_id) if profile and profile.org_unit_id else None
+
+    def self_review(reason):
+        return {
+            "reviewer_id": user.id,
+            "reviewer_name": user.display_name,
+            "department_id": unit.id if unit else None,
+            "department_name": unit.name if unit else None,
+            "levels_up": None,
+            "self_review": True,
+            "reason": reason,
+        }
+
+    if unit is None:
+        return self_review("未分配部门")
+    if unit.status != "active":
+        return self_review("所属部门已停用")
+    current = unit
+    levels = 0
+    seen = set()
+    while current is not None and current.id not in seen:
+        seen.add(current.id)
+        if current.status != "active":
+            return self_review("所属部门已停用")
+        manager_id = current.manager_user_id
+        if manager_id and manager_id != user_id:
+            manager = await db.get(User, manager_id)
+            manager_membership = await db.scalar(
+                select(Membership.id).where(
+                    Membership.user_id == manager_id, Membership.workspace_id == ws
+                )
+            )
+            if manager is None or manager.status != "active" or manager_membership is None:
+                return self_review(f"部门「{current.name}」负责人已停用或不在空间")
+            return {
+                "reviewer_id": manager_id,
+                "reviewer_name": manager.display_name,
+                "department_id": current.id,
+                "department_name": current.name,
+                "levels_up": levels,
+                "self_review": False,
+                "reason": None,
+            }
+        current = units.get(current.parent_id) if current.parent_id else None
+        levels += 1
+    return self_review("未找到上级负责人")
 
 
 async def directory(db):
@@ -130,6 +264,7 @@ async def organization_context(db, workspace_id):
         .all()
     )
     ids = {p["user_id"] for p in people}
+    names = {p["user_id"]: p["display_name"] for p in people}
     data = {
         "workspace_id": str(workspace_id),
         "current_user_id": str(a.user_id),
@@ -151,6 +286,7 @@ async def organization_context(db, workspace_id):
             "parent_id": str(o.parent_id) if o.parent_id else None,
             "name": o.name,
             "manager_user_id": str(o.manager_user_id) if str(o.manager_user_id) in ids else None,
+            "manager_name": names.get(str(o.manager_user_id)) if str(o.manager_user_id) in ids else None,
         }
         if len(json.dumps(data, ensure_ascii=False)) + len(json.dumps(item, ensure_ascii=False)) > 10800:
             data["truncated"] = True

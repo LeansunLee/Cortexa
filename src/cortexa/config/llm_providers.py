@@ -89,6 +89,7 @@ MODEL_SCENARIOS: dict[str, tuple[str, str, str]] = {
     "title": ("对话命名", "首轮对话自动生成简洁标题", "agent"),
     "rag_summary": ("知识库文档摘要", "入库文档的摘要生成", "global"),
     "rag_retrieval": ("检索改写", "HyDE 假设片段与上下文化检索改写", "global"),
+    "rag_evidence": ("知识库证据判定", "判定检索片段对本轮问题的支持范围", "agent"),
     "sql_draft": ("SQL 草稿", "数据能力 SQL 与参数草稿生成", "workspace"),
     "schema_generation": ("能力 Schema 生成", "数据能力输入 Schema 编辑", "workspace"),
 }
@@ -128,7 +129,8 @@ def create_llm_for(
     config_path: Path | None = None,
 ) -> Any:
     """按场景解析供应商并构建模型实例；等价于 create_llm(resolve_model_name(...))。"""
-    return create_llm(resolve_model_name(agent, scenario, fallback, config_path), config_path)
+    name = resolve_model_name(agent, scenario, fallback, config_path)
+    return create_llm(name) if config_path is None else create_llm(name, config_path)
 
 
 def provider_exists(name: str | None, config_path: Path | None = None) -> bool:
@@ -140,7 +142,9 @@ def provider_exists(name: str | None, config_path: Path | None = None) -> bool:
     return name in providers
 
 
-def create_llm(name: str | None = None, config_path: Path | None = None) -> Any:
+def create_llm(
+    name: str | None = None, config_path: Path | None = None, *, max_retries: int | None = None
+) -> Any:
     cfg = get_provider_config(name, config_path)
     from cortexa.usage.collector import UsageCallback
     provider_name = name or _load_yaml_config(config_path).get("llm", {}).get("default", "openai")
@@ -156,6 +160,8 @@ def create_llm(name: str | None = None, config_path: Path | None = None) -> Any:
             "temperature": cfg.temperature,
             "max_tokens": cfg.max_tokens,
         }
+        if max_retries is not None:
+            kwargs["max_retries"] = max_retries
         # Always pass api_key — empty string triggers a clear error
         # instead of silently falling back to OPENAI_API_KEY
         kwargs["api_key"] = cfg.api_key or "not-configured"
@@ -175,6 +181,7 @@ def create_llm(name: str | None = None, config_path: Path | None = None) -> Any:
             temperature=cfg.temperature,
             max_tokens=cfg.max_tokens,
             api_key=cfg.api_key,
+            **({"max_retries": max_retries} if max_retries is not None else {}),
         )
 
     if cfg.kind == "ollama":

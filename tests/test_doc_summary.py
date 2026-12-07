@@ -1,4 +1,4 @@
-"""LLM document summaries and two-stage knowledge retrieval regressions."""
+"""LLM document summaries and knowledge passage provenance regressions."""
 
 import asyncio
 import io
@@ -14,7 +14,7 @@ import pytest
 from fastapi import BackgroundTasks
 from fastapi import UploadFile
 
-from cortexa.agents.knowledge import _build_query_context, _score_text, retrieve_knowledge
+from cortexa.agents.knowledge import retrieve_knowledge
 from cortexa.api import knowledge
 from cortexa.config import llm_providers
 from cortexa.data import doc_storage
@@ -53,12 +53,31 @@ def document(name, content, metadata=None):
 
 
 def run_retrieval(monkeypatch, documents, query, full_texts=None):
+    from cortexa.agents import knowledge as knowledge_module
+    from cortexa.rag.evidence import EvidenceReview, EvidenceVerdict
+
     agent = SimpleNamespace(id=uuid.uuid4(), workspace_id=uuid.uuid4(), knowledge_base_ids=[])
-    database = SimpleNamespace(
-        execute=AsyncMock(return_value=Mock(scalars=lambda: Mock(all=lambda: documents)))
-    )
+    database = SimpleNamespace(execute=AsyncMock(side_effect=[
+        Mock(scalars=lambda: Mock(all=lambda: documents)),
+        Mock(all=lambda: []),
+    ]))
     store = full_texts or {}
     monkeypatch.setattr(doc_storage, "load_document_content", lambda identifier: store.get(identifier))
+
+    async def judge(agent, query, candidates, *, trace):
+        return EvidenceReview(
+            requirements=[query],
+            missing=[],
+            verdicts=[
+                EvidenceVerdict(
+                    candidate_id=candidate.candidate_id, grade="DIRECT", supported_claims=[],
+                    conflict=False, reason="测试判定",
+                )
+                for candidate in candidates
+            ],
+        )
+
+    monkeypatch.setattr(knowledge_module, "judge_evidence", judge)
     sources = []
     context = asyncio.run(retrieve_knowledge(agent, query, database, sources=sources))
     return context, sources
@@ -139,11 +158,6 @@ def test_stage_two_skips_empty_full_text_but_keeps_summary_hit(monkeypatch):
     assert len(sources) == 1
 
 
-def test_score_text_prefers_title_mentions():
-    ctx = _build_query_context('黑旗600的定价政策返利补贴')
-    target = _score_text('黑旗600价格签批.pdf', '32800 元', ctx)
-    other = _score_text('灰石300政策返利补贴.pdf', '定价政策返利补贴黑旗', ctx)
-    assert target > other
 
 
 # --- Upload wiring ----------------------------------------------------------

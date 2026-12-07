@@ -398,3 +398,96 @@ def test_correction_invalid_period():
             valid_from=date("2026-09-02"),
             valid_to=date("2026-09-01"),
         )
+
+
+@pytest.mark.skipif(not os.getenv("MEMORY_TEST_DATABASE_URL"), reason="PostgreSQL test URL required")
+def test_retrieval_overview_mode_returns_inventory():
+    """Search stays a pure relevance lookup (zero match = EMPTY), while the
+    explicit overview mode lists the active inventory and never leaks other
+    users' preferences."""
+    asyncio.run(overview_scenario())
+
+
+async def overview_scenario():
+    url = os.environ["MEMORY_TEST_DATABASE_URL"]
+    schema = "memory2_test_" + uuid.uuid4().hex
+    root = create_async_engine(url)
+    async with root.begin() as c:
+        await c.execute(text("CREATE SCHEMA " + schema))
+    engine = create_async_engine(url, connect_args={"server_settings": {"search_path": schema}})
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+    context = None
+    try:
+        async with engine.begin() as c:
+            await c.run_sync(Base.metadata.create_all)
+        async with factory() as db:
+            w = Workspace(name="Memory overview test")
+            asker = User(username="asker", display_name="Asker", password_hash="unused")
+            peer = User(username="peer", display_name="Peer", password_hash="unused")
+            db.add_all([w, asker, peer])
+            await db.flush()
+            agent = Agent(workspace_id=w.id, name="Peter", status="active")
+            db.add(agent)
+            await db.commit()
+
+        def actor(user):
+            return Actor(
+                user.id,
+                user.username,
+                False,
+                False,
+                1,
+                workspace_id=w.id,
+                memberships={w.id: {"permissions": {"agent.use", "agent.operate", "workspace.manage"}, "agent_ids": {agent.id}, "all_agents": False}},
+            )
+
+        context = current_actor.set(actor(asker))
+        async with factory() as db:
+            db.add_all(
+                [
+                    # search_terms deliberately disjoint from the meta query below.
+                    Memory(
+                        workspace_id=w.id,
+                        agent_id=agent.id,
+                        type="semantic",
+                        content="浙江省有25家合作经销商",
+                        search_terms=["浙江", "经销商"],
+                        importance=0.8,
+                    ),
+                    # Another user's preference must stay out of the asker's overview.
+                    Memory(
+                        workspace_id=w.id,
+                        agent_id=agent.id,
+                        type="semantic",
+                        memory_kind="preference",
+                        subject_type="user",
+                        subject_id=str(peer.id),
+                        subject_name="Peer",
+                        content="Peer 偏好周报用英文",
+                        search_terms=["周报", "英文"],
+                        importance=0.9,
+                    ),
+                ]
+            )
+            await db.commit()
+        async with factory() as db:
+            # Search mode with an unmatched meta query must stay honestly empty.
+            empty = await retrieve(db, agent.id, "你记得什么")
+            assert not empty.memories
+            assert empty.trace.get("mode") is None
+            # Overview mode lists the inventory without peer preferences.
+            inventory = await retrieve(db, agent.id, "你记得什么", overview=True)
+            assert inventory.trace.get("mode") == "overview"
+            assert len(inventory.memories) == 1, "overview must exclude other users' preferences"
+            assert inventory.memories[0].content == "浙江省有25家合作经销商"
+            # A query matching search terms keeps the normal relevance path.
+            normal = await retrieve(db, agent.id, "浙江经销商")
+            assert normal.trace.get("mode") is None
+            assert {m.id for m in normal.memories} == {m.id for m in inventory.memories}
+    finally:
+        if context is not None:
+            current_actor.reset(context)
+        await engine.dispose()
+        async with root.begin() as c:
+            await c.execute(text("DROP SCHEMA " + schema + " CASCADE"))
+        await root.dispose()

@@ -1,11 +1,7 @@
 """Parent-Child Document Retriever.
 
-Uses small child chunks for precise retrieval, then returns the larger
-parent chunk as context for the LLM. This balances retrieval precision
-with generation context quality.
-
-NOTE: Requires DB schema changes (see migrations/add_parent_child_fields.sql):
-  - DocumentChunk needs: parent_chunk_id (UUID), is_parent (bool)
+Ranks child chunks and optionally returns their parent text as context.
+Parent links are read from chunk metadata.
 """
 
 from __future__ import annotations
@@ -14,6 +10,9 @@ import uuid
 from dataclasses import dataclass
 from typing import List
 
+from starlette.concurrency import run_in_threadpool
+
+from cortexa.rag.bm25_search import chunk_metadata, load_searchable_chunks, rank_chunk_queries
 from cortexa.rag.chunker import Chunk
 
 
@@ -174,117 +173,77 @@ async def index_parent_child(
     return child_count
 
 
+def _is_parent(metadata: object) -> bool:
+    if not isinstance(metadata, dict):
+        return False
+    return str(metadata.get("is_parent", "")).casefold() in {"true", "1"}
+
+
+def _parent_id(metadata: dict) -> uuid.UUID | None:
+    value = metadata.get("parent_chunk_id") or metadata.get("parent_id")
+    if value is None:
+        return None
+    try:
+        return uuid.UUID(str(value))
+    except ValueError:
+        return None
+
+
 async def parent_child_retrieve(
     db_session,
     knowledge_base_ids: List[str],
     query_text: str,
     top_k: int = 5,
     search_fn=None,
+    *,
+    min_score: float = 0.0,
+    use_parent_context: bool = True,
 ) -> List[dict]:
-    """Retrieve using parent-child strategy.
-
-    1. Search child chunks for precise matching
-    2. Return parent chunks as context
-
-    Args:
-        db_session: Async DB session.
-        knowledge_base_ids: List of knowledge base IDs to search.
-        query_text: The search query.
-        top_k: Number of results to return.
-        search_fn: Optional custom search function. If None, uses BM25.
-
-    Returns:
-        List of results with parent context.
-    """
-    import uuid as uuid_lib
-    from sqlalchemy import text
-    from cortexa.db.models import DocumentChunk, Document
-
-    if not knowledge_base_ids or not query_text.strip():
+    """Rank child chunks and expand readable parent text within the same document."""
+    if not knowledge_base_ids or not query_text.strip() or top_k <= 0:
         return []
 
-    kb_uuids = []
-    for kid in knowledge_base_ids:
-        try:
-            kb_uuids.append(uuid_lib.UUID(kid))
-        except (ValueError, AttributeError):
-            continue
-
-    if not kb_uuids:
+    rows = await load_searchable_chunks(db_session, knowledge_base_ids)
+    if not rows:
         return []
-
-    # Step 1: Search child chunks
-    if search_fn:
-        child_results = await search_fn(db_session, knowledge_base_ids, query_text, top_k * 2)
+    children = [row for row in rows if not _is_parent(row.chunk_metadata)]
+    if search_fn is None:
+        child_results, = await run_in_threadpool(rank_chunk_queries, children, [query_text], None, min_score)
     else:
-        from cortexa.rag.bm25_search import bm25_retrieve
-        child_results = await bm25_retrieve(db_session, knowledge_base_ids, query_text, top_k * 2)
+        readable = {row.chunk_id for row in children}
+        hits = await search_fn(db_session, knowledge_base_ids, query_text, top_k * 2)
+        child_results = [hit for hit in hits if hit.chunk_id in readable and hit.score >= min_score]
 
-    # Step 2: Collect parent chunk IDs from child metadata
-    parent_ids = set()
-    child_to_parent = {}
-    for result in child_results:
-        metadata = getattr(result, 'metadata', None) or {}
-        parent_id_str = metadata.get("parent_chunk_id")
-        if parent_id_str:
-            try:
-                parent_id = uuid_lib.UUID(parent_id_str)
-                parent_ids.add(parent_id)
-                child_to_parent[result.chunk_id] = parent_id
-            except (ValueError, AttributeError):
-                pass
-
-    # Step 3: Fetch parent chunks
-    parent_chunks = {}
-    if parent_ids:
-        parent_id_list = ", ".join([f"'{pid}'" for pid in parent_ids])
-        sql = text(f"""
-            SELECT
-                dc.id as chunk_id,
-                dc.document_id,
-                d.name as document_name,
-                dc.content
-            FROM t_document_chunks dc
-            JOIN t_documents d ON d.id = dc.document_id
-            JOIN t_knowledge_bases kb ON kb.id = dc.knowledge_base_id
-            WHERE dc.id IN ({parent_id_list})
-              AND kb.status = 'active'
-              AND d.status = 'active'
-              AND (d.valid_until IS NULL OR d.valid_until >= (CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Shanghai')::date)
-        """)
-        result = await db_session.execute(sql)
-        for row in result.fetchall():
-            parent_chunks[row.chunk_id] = {
-                "chunk_id": row.chunk_id,
-                "document_id": row.document_id,
-                "document_name": row.document_name,
-                "content": row.content,
-            }
-
-    # Step 4: Build results - child match + parent context
-    final_results = []
-    seen_parents = set()
-
-    for child_result in child_results[:top_k * 2]:
-        parent_id = child_to_parent.get(child_result.chunk_id)
-        parent_data = parent_chunks.get(parent_id) if parent_id else None
-
-        parent_key = parent_id or child_result.chunk_id
-        if parent_key in seen_parents:
+    by_id = {row.chunk_id: row for row in rows}
+    matches = []
+    seen = set()
+    for child in child_results:
+        row = by_id[child.chunk_id]
+        metadata = chunk_metadata(row.chunk_metadata)
+        parent = by_id.get(_parent_id(metadata)) if use_parent_context else None
+        if parent is not None and (parent.document_id != row.document_id or parent.chunk_id == row.chunk_id):
+            parent = None
+        key = parent.chunk_id if parent is not None else row.chunk_id
+        if key in seen:
             continue
-        seen_parents.add(parent_key)
-
-        final_results.append({
-            "chunk_id": child_result.chunk_id,
-            "document_id": child_result.document_id,
-            "document_name": child_result.document_name,
-            "child_content": child_result.content,
-            "parent_content": parent_data["content"] if parent_data else child_result.content,
-            "score": child_result.score,
-            "is_parent_context": parent_data is not None,
+        seen.add(key)
+        matches.append({
+            "chunk_id": row.chunk_id,
+            "document_id": row.document_id,
+            "document_name": row.document_name,
+            "child_content": row.content[:2000],
+            "parent_content": parent.content if parent is not None else row.content[:2000],
+            "score": child.score,
+            "is_parent_context": parent is not None,
+            "metadata": metadata,
         })
 
-        if len(final_results) >= top_k:
-            break
-
-    return final_results
+    selected = matches[:top_k]
+    counts = {
+        "matched_count": len(matches),
+        "selected_count": len(selected),
+        "truncated": len(selected) < len(matches),
+    }
+    for match in selected:
+        match["metadata"].update(counts)
+    return selected

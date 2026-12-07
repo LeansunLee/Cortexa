@@ -9,6 +9,7 @@ const routes = [
   { path: "/projects/:id", component: () => import("../views/Projects.vue") },
   { path: "/works", component: () => import("../views/Works.vue") },
   { path: "/works/:id", component: () => import("../views/Works.vue") },
+  { path: "/automations", component: () => import("../views/Automations.vue") },
   { path: '/login', component: () => import('../views/Login.vue') },
   { path: '/dms-sso', component: () => import('../views/DmsSso.vue') },
   { path: '/change-password', component: () => import('../views/Login.vue') },

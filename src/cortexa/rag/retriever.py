@@ -1,23 +1,27 @@
 """RAG retrieval service - unified retrieval with multiple strategies.
 
-Supports:
-- BM25 keyword retrieval (default)
-- HyDE (Hypothetical Document Embeddings)
-- Multi-Query with RRF fusion
-- Contextual Retrieval
-- Parent-Child retrieval
+Supports BM25, HyDE, Multi-Query, Ensemble, and Parent-Child retrieval.
 """
 
 from __future__ import annotations
 
-import uuid
+import logging
+import math
 import os
+import struct
+import uuid
+from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from typing import List, Literal
 
+from sqlalchemy import Row, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from starlette.concurrency import run_in_threadpool
 
-from cortexa.db.models import DocumentChunk, Document
+from cortexa.db.models import Document, DocumentChunk, KnowledgeBase
+from cortexa.rag.bm25_search import BM25Result, chunk_metadata, load_searchable_chunks, valid_knowledge_base_ids
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -35,7 +39,7 @@ class RetrievalConfig:
     """Unified configuration for all retrieval strategies."""
     strategy: Literal["bm25", "hyde", "multi_query", "ensemble", "parent_child"] = "bm25"
     top_k: int = 5
-    min_score: float = 0.1
+    min_score: float = 0.0
     # HyDE specific
     hyde_prompt_template: str | None = None
     # Multi-Query specific
@@ -53,95 +57,32 @@ async def retrieve_relevant_chunks(
     knowledge_base_ids: List[str],
     query_text: str,
     top_k: int = 5,
-    min_score: float = 0.1,
+    min_score: float = 0.0,
     strategy: str = "bm25",
     config: RetrievalConfig | None = None,
 ) -> List[RetrievalResult]:
-    """Retrieve the most relevant document chunks for a query.
-
-    Args:
-        db: Async database session.
-        knowledge_base_ids: List of knowledge base IDs to search.
-        query_text: The search query.
-        top_k: Number of results to return.
-        min_score: Minimum score threshold.
-        strategy: Retrieval strategy name.
-        config: Optional retrieval configuration.
-
-    Returns:
-        List of RetrievalResult objects.
-    """
+    """Return raw chunk matches from the selected retrieval strategy."""
     if not knowledge_base_ids or not query_text.strip():
         return []
 
-    top_k = max(1, min(int(top_k), int(os.getenv("KNOWLEDGE_SEARCH_MAX_TOP_K", "50"))))
+    kb_ids = [str(kb_id) for kb_id in valid_knowledge_base_ids(knowledge_base_ids)]
+    if not kb_ids:
+        return []
 
-    if config is None:
-        config = RetrievalConfig(strategy=strategy, top_k=top_k, min_score=min_score)
-    else:
-        config.strategy = strategy
-        config.top_k = top_k
-        config.min_score = min_score
-
-    requested_top_k = config.top_k
-    config = replace(config, top_k=min(50, max(requested_top_k, requested_top_k * 3)))
+    max_top_k = int(os.getenv("KNOWLEDGE_SEARCH_MAX_TOP_K", "50"))
+    top_k = max(1, min(int(top_k), max_top_k, 50))
+    config = replace(config or RetrievalConfig(), strategy=strategy, top_k=top_k, min_score=min_score)
+    retrieve = {
+        "hyde": _retrieve_hyde,
+        "multi_query": _retrieve_multi_query,
+        "ensemble": _retrieve_ensemble,
+        "parent_child": _retrieve_parent_child,
+    }.get(strategy, _retrieve_bm25)
     try:
-        if config.strategy == "hyde":
-            results = await _retrieve_hyde(db, knowledge_base_ids, query_text, config)
-        elif config.strategy == "multi_query":
-            results = await _retrieve_multi_query(db, knowledge_base_ids, query_text, config)
-        elif config.strategy == "ensemble":
-            results = await _retrieve_ensemble(db, knowledge_base_ids, query_text, config)
-        elif config.strategy == "parent_child":
-            results = await _retrieve_parent_child(db, knowledge_base_ids, query_text, config)
-        else:
-            # Default: BM25
-            results = await _retrieve_bm25(db, knowledge_base_ids, query_text, config)
-
-        results = await _gate_results(db, knowledge_base_ids, query_text, results, config.strategy)
-        return [
-            RetrievalResult(
-                chunk_id=r.chunk_id,
-                document_id=r.document_id,
-                document_name=r.document_name,
-                content=r.content,
-                score=r.score,
-                metadata=r.metadata,
-            )
-            for r in results[:requested_top_k]
-        ]
-    except Exception as e:
-        print(f"[RAG] Retrieval failed (strategy={config.strategy}): {e}")
+        return await retrieve(db, kb_ids, query_text, config)
+    except Exception:
+        logger.exception("Knowledge retrieval failed (strategy=%s)", strategy)
         return []
-
-
-async def _gate_results(db, knowledge_base_ids, query, results, algorithm):
-    """Gate every strategy against the original query, after candidate recall."""
-    if not results:
-        return []
-    from sqlalchemy import select, or_, func
-    from cortexa.db.models import KnowledgeBase
-    from cortexa.rag.relevance import analyze_query, assess
-    documents = list((await db.scalars(select(Document).join(KnowledgeBase).where(
-        Document.knowledge_base_id.in_([uuid.UUID(str(k)) for k in knowledge_base_ids]),
-        Document.status == 'active', KnowledgeBase.status == 'active',
-        or_(Document.valid_until.is_(None), Document.valid_until >= func.date(func.timezone('Asia/Shanghai', func.now()))),
-    ))).all())
-    analysis = analyze_query(query, documents)
-    docs = {str(d.id): d for d in documents}
-    accepted = []
-    for result in results:
-        doc = docs.get(str(result.document_id))
-        if doc is None:
-            continue
-        decision = assess(doc, query, result.content, analysis, result.score, algorithm)
-        if decision['eligible']:
-            result.metadata = {**(result.metadata or {}), 'evidence_grade': decision['evidence_grade'],
-                               'purpose': decision['purpose'], 'relevance': decision}
-            accepted.append(result)
-    order = {'DIRECT': 0, 'RELATED': 1, 'BACKGROUND': 2}
-    return sorted(accepted, key=lambda r: (order[r.metadata['evidence_grade']],
-                  -r.metadata['relevance']['rerank_score'], -r.score))
 
 
 async def _retrieve_bm25(
@@ -153,17 +94,41 @@ async def _retrieve_bm25(
     """BM25-only retrieval."""
     from cortexa.rag.bm25_search import bm25_retrieve
     results = await bm25_retrieve(db, knowledge_base_ids, query_text, config.top_k, config.min_score)
+    return _from_bm25(results)
+
+
+def _from_bm25(results: List[BM25Result]) -> List[RetrievalResult]:
     return [
-        RetrievalResult(
-            chunk_id=r.chunk_id,
-            document_id=r.document_id,
-            document_name=r.document_name,
-            content=r.content,
-            score=r.score,
-            metadata=r.metadata,
-        )
+        RetrievalResult(r.chunk_id, r.document_id, r.document_name, r.content, r.score, r.metadata)
         for r in results
     ]
+
+
+def _create_retrieval_model():
+    from cortexa.config.llm_providers import create_llm, get_provider_config, resolve_model_name
+
+    try:
+        name = resolve_model_name(scenario="rag_retrieval")
+        provider = get_provider_config(name)
+        if provider.kind in {"openai", "anthropic"} and not provider.api_key.strip():
+            return None
+        return create_llm(name)
+    except Exception:
+        logger.debug("Retrieval model is unavailable", exc_info=True)
+        return None
+
+
+def _hyde_embedding(query: str, prompt_template: str | None) -> list[float]:
+    from cortexa.rag.embedder import embed_query
+    from cortexa.rag.hyde import generate_hypothetical_answer
+
+    model = _create_retrieval_model()
+    if model is None:
+        return []
+    hypothetical = generate_hypothetical_answer(query, llm=model, prompt_template=prompt_template)
+    if not hypothetical.hypothetical_answer:
+        return []
+    return embed_query(hypothetical.hypothetical_answer)
 
 
 async def _retrieve_hyde(
@@ -172,25 +137,23 @@ async def _retrieve_hyde(
     query_text: str,
     config: RetrievalConfig,
 ) -> List[RetrievalResult]:
-    """HyDE retrieval: generate hypothetical answer, then search."""
-    # Preserve the configured vector path, but never expand an entity into
-    # a model-generated hypothetical answer. Only business synonyms are added.
-    from cortexa.rag.relevance import analyze_query
-    from cortexa.rag.embedder import embed_query
-    from cortexa.rag.bm25_search import bm25_retrieve
-    analysis = analyze_query(query_text)
-    constrained_query = query_text + " " + " ".join(analysis.expansion)
-    try:
-        embedding = embed_query(constrained_query)
-        results = await _vector_search(db, knowledge_base_ids, embedding, config)
-        if results:
-            return results
-    except Exception as e:
-        print(f"[HyDE] Constrained vector search unavailable, falling back to BM25: {e}")
-    results = await bm25_retrieve(db, knowledge_base_ids, query_text, config.top_k, config.min_score)
-    return [RetrievalResult(chunk_id=r.chunk_id, document_id=r.document_id,
-                            document_name=r.document_name, content=r.content, score=r.score,
-                            metadata=r.metadata) for r in results]
+    """Search with the embedding of a hypothetical document passage."""
+    from cortexa.rag.bm25_search import rank_chunk_queries
+
+    rows = await load_searchable_chunks(db, knowledge_base_ids, with_embeddings=True)
+    if not rows:
+        return []
+    if any(row.embedding for row in rows):
+        try:
+            embedding = await run_in_threadpool(_hyde_embedding, query_text, config.hyde_prompt_template)
+            results = await run_in_threadpool(_rank_vector_chunks, rows, embedding, config)
+        except Exception:
+            logger.debug("HyDE search is unavailable", exc_info=True)
+        else:
+            if results:
+                return results
+    rankings = await run_in_threadpool(rank_chunk_queries, rows, [query_text], config.top_k, config.min_score)
+    return _from_bm25(rankings[0])
 
 
 async def _retrieve_multi_query(
@@ -199,59 +162,26 @@ async def _retrieve_multi_query(
     query_text: str,
     config: RetrievalConfig,
 ) -> List[RetrievalResult]:
-    """Multi-Query retrieval with RRF fusion."""
-    from cortexa.rag.multi_query import generate_query_variants, reciprocal_rank_fusion, MultiQueryConfig
-    from cortexa.rag.bm25_search import bm25_retrieve
+    """Fuse lexical rankings for the original query and model paraphrases."""
+    from cortexa.rag.bm25_search import rank_chunk_queries
+    from cortexa.rag.multi_query import MultiQueryConfig, generate_query_variants
 
-    mq_config = MultiQueryConfig(
-        num_variants=config.num_query_variants,
-        rrf_k=config.rrf_k,
-    )
-
-    # Generate query variants
-    variants = generate_query_variants(query_text, config=mq_config)
-    print(f"[MultiQuery] Generated {len(variants)} variants: {variants}")
-
-    # Retrieve for each variant
-    result_lists = []
-    for variant in variants:
-        try:
-            bm25_results = await bm25_retrieve(db, knowledge_base_ids, variant, config.top_k * 2, config.min_score)
-            result_dicts = [
-                {"id": str(r.chunk_id), "chunk_id": r.chunk_id, "document_id": r.document_id,
-                 "document_name": r.document_name, "content": r.content, "score": r.score}
-                for r in bm25_results
-            ]
-            result_lists.append(result_dicts)
-        except Exception as e:
-            print(f"[MultiQuery] Retrieval failed for variant '{variant}': {e}")
-            continue
-
-    if not result_lists:
+    rows = await load_searchable_chunks(db, knowledge_base_ids)
+    if not rows:
         return []
-
-    # Merge with RRF
-    merged = reciprocal_rank_fusion(result_lists, k=config.rrf_k)
-
-    # Deduplicate and limit
-    seen = set()
-    final = []
-    for item in merged:
-        chunk_id = item.get("chunk_id")
-        if chunk_id and chunk_id not in seen:
-            seen.add(chunk_id)
-            final.append(RetrievalResult(
-                chunk_id=item["chunk_id"],
-                document_id=item["document_id"],
-                document_name=item["document_name"],
-                content=item["content"][:2000],
-                score=item.get("rrf_score", item.get("score", 0)),
-                metadata={"variants_used": variants},
-            ))
-        if len(final) >= config.top_k:
-            break
-
-    return final
+    mq_config = MultiQueryConfig(num_variants=config.num_query_variants, rrf_k=config.rrf_k)
+    model = _create_retrieval_model() if mq_config.num_variants > 0 else None
+    variants = await run_in_threadpool(generate_query_variants, query_text, model, mq_config)
+    metadata = {"variants_used": variants}
+    candidate_limit = config.top_k if len(variants) == 1 else config.top_k * 2
+    rankings = await run_in_threadpool(rank_chunk_queries, rows, variants, candidate_limit, config.min_score)
+    result_lists = [_from_bm25(results) for results in rankings]
+    if len(variants) == 1:
+        return [
+            replace(result, metadata={**(result.metadata or {}), **metadata})
+            for result in result_lists[0]
+        ]
+    return _fuse_results(result_lists, config, metadata)
 
 
 async def _retrieve_ensemble(
@@ -260,66 +190,63 @@ async def _retrieve_ensemble(
     query_text: str,
     config: RetrievalConfig,
 ) -> List[RetrievalResult]:
-    """Ensemble retrieval: BM25 + Vector with RRF fusion."""
-    # BM25 results
-    from cortexa.rag.bm25_search import bm25_retrieve
-    bm25_results = await bm25_retrieve(db, knowledge_base_ids, query_text, config.top_k * 2, config.min_score)
+    """Fuse lexical and vector rankings with their configured weights."""
+    from cortexa.rag.bm25_search import rank_chunk_queries
+    from cortexa.rag.embedder import embed_query
 
-    bm25_dicts = [
-        {"id": str(r.chunk_id), "chunk_id": r.chunk_id, "document_id": r.document_id,
-         "document_name": r.document_name, "content": r.content, "score": r.score}
-        for r in bm25_results
-    ]
-
-    # Vector results
-    vector_dicts = []
-    try:
-        from cortexa.rag.embedder import embed_query
-        embedding = embed_query(query_text)
-        vector_results = await _vector_search(db, knowledge_base_ids, embedding, config)
-        vector_dicts = [
-            {"id": str(r.chunk_id), "chunk_id": r.chunk_id, "document_id": r.document_id,
-             "document_name": r.document_name, "content": r.content, "score": r.score}
-            for r in vector_results
-        ]
-    except Exception as e:
-        print(f"[Ensemble] Vector search failed: {e}")
-
-    if not bm25_dicts and not vector_dicts:
+    rows = await load_searchable_chunks(db, knowledge_base_ids, with_embeddings=True)
+    if not rows:
         return []
+    candidate_config = replace(config, top_k=config.top_k * 2)
+    bm25_results = []
+    if config.bm25_weight > 0:
+        rankings = await run_in_threadpool(rank_chunk_queries, rows, [query_text],
+                                           candidate_config.top_k, candidate_config.min_score)
+        bm25_results = _from_bm25(rankings[0])
 
-    # Merge with weighted RRF
+    vector_results = []
+    if config.vector_weight > 0 and any(row.embedding for row in rows):
+        try:
+            embedding = await run_in_threadpool(embed_query, query_text)
+            vector_results = await run_in_threadpool(_rank_vector_chunks, rows, embedding, candidate_config)
+        except Exception:
+            logger.debug("Ensemble vector search is unavailable", exc_info=True)
+
+    return _fuse_results(
+        [bm25_results, vector_results], config, {"strategy": "ensemble"},
+        weights=[config.bm25_weight, config.vector_weight],
+    )
+
+
+def _fuse_results(
+    rankings: List[List[RetrievalResult]],
+    config: RetrievalConfig,
+    metadata: dict,
+    *,
+    weights: List[float] | None = None,
+) -> List[RetrievalResult]:
     from cortexa.rag.multi_query import reciprocal_rank_fusion
 
-    # Apply weights by duplicating results
-    weighted_lists = []
-    if bm25_dicts:
-        weighted_lists.append(bm25_dicts)
-    if vector_dicts:
-        weighted_lists.append(vector_dicts)
-
-    merged = reciprocal_rank_fusion(weighted_lists, k=config.rrf_k)
-
-    # Deduplicate
-    seen = set()
-    final = []
-    for item in merged:
-        chunk_id = item.get("chunk_id")
-        if chunk_id and chunk_id in seen:
-            continue
-        seen.add(chunk_id)
-        final.append(RetrievalResult(
-            chunk_id=item["chunk_id"],
-            document_id=item["document_id"],
-            document_name=item["document_name"],
-            content=item["content"][:2000],
-            score=item.get("rrf_score", 0),
-            metadata={"strategy": "ensemble"},
-        ))
-        if len(final) >= config.top_k:
-            break
-
-    return final
+    entries = [[{"chunk_id": result.chunk_id, "result": result} for result in group] for group in rankings]
+    merged = reciprocal_rank_fusion(entries, k=config.rrf_k, weights=weights)
+    # A source with capped candidates cannot tell us the total number of fused matches.
+    limited_source = any(
+        group and (weights is None or weights[index] > 0) and (group[0].metadata or {}).get("truncated")
+        for index, group in enumerate(rankings)
+    )
+    counts = (
+        {"truncated": True} if limited_source else
+        {"matched_count": len(merged), "truncated": len(merged) > config.top_k}
+    )
+    counts["selected_count"] = min(len(merged), config.top_k)
+    return [
+        replace(
+            entry["result"],
+            score=entry["rrf_score"],
+            metadata={**chunk_metadata(entry["result"].metadata), **metadata, **counts},
+        )
+        for entry in merged[:config.top_k]
+    ]
 
 
 async def _retrieve_parent_child(
@@ -332,7 +259,8 @@ async def _retrieve_parent_child(
     from cortexa.rag.parent_child import parent_child_retrieve
 
     results = await parent_child_retrieve(
-        db, knowledge_base_ids, query_text, config.top_k
+        db, knowledge_base_ids, query_text, config.top_k,
+        min_score=config.min_score, use_parent_context=config.use_parent_context,
     )
 
     return [
@@ -343,6 +271,7 @@ async def _retrieve_parent_child(
             content=r["parent_content"] if config.use_parent_context else r["child_content"],
             score=r["score"],
             metadata={
+                **r["metadata"],
                 "child_content": r["child_content"],
                 "is_parent_context": r["is_parent_context"],
             },
@@ -351,143 +280,35 @@ async def _retrieve_parent_child(
     ]
 
 
-async def _vector_search(
-    db: AsyncSession,
-    knowledge_base_ids: List[str],
-    query_embedding: List[float],
-    config: RetrievalConfig,
-) -> List[RetrievalResult]:
-    """Vector cosine similarity search using stored embeddings."""
-    from sqlalchemy import text
-    from cortexa.rag.embedder import embedding_to_bytes
-
-    kb_uuids = []
-    for kid in knowledge_base_ids:
-        try:
-            kb_uuids.append(uuid.UUID(kid))
-        except (ValueError, AttributeError):
-            continue
-
-    if not kb_uuids:
+def _rank_vector_chunks(rows: Sequence[Row], embedding: List[float], config: RetrievalConfig) -> List[RetrievalResult]:
+    """Rank using cosine similarity over the stored float32 byte arrays."""
+    query_norm = math.hypot(*embedding)
+    if query_norm == 0 or not math.isfinite(query_norm):
         return []
-
-    # Use pgvector cosine distance if available, otherwise fetch and compute
-    kb_placeholders = ", ".join([f"'{kid}'" for kid in kb_uuids])
-    query_bytes = embedding_to_bytes(query_embedding)
-
-    sql = text(f"""
-        SELECT
-            dc.id as chunk_id,
-            dc.document_id,
-            d.name as document_name,
-            dc.content,
-            dc.embedding,
-            1 - (dc.embedding <=> :query_embedding::bytea) as cosine_similarity
-        FROM t_document_chunks dc
-        JOIN t_documents d ON d.id = dc.document_id
-        JOIN t_knowledge_bases kb ON kb.id = dc.knowledge_base_id
-        WHERE dc.knowledge_base_id IN ({kb_placeholders})
-          AND kb.status = 'active'
-          AND d.status = 'active'
-          AND (d.valid_until IS NULL OR d.valid_until >= (CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Shanghai')::date)
-          AND dc.embedding IS NOT NULL
-          AND length(dc.content) > 10
-        ORDER BY dc.embedding <=> :query_embedding::bytea
-        LIMIT :limit
-    """)
-
-    try:
-        # A failed pgvector query must not poison the caller's transaction.
-        async with db.begin_nested():
-            result = await db.execute(sql, {"query_embedding": query_bytes, "limit": config.top_k * 2})
-            rows = result.fetchall()
-    except Exception as e:
-        # Fallback: fetch all and compute cosine similarity in Python
-        print(f"[VectorSearch] PG cosine search failed, using Python fallback: {e}")
-        rows = await _vector_search_fallback(db, kb_uuids, query_embedding, config)
-
-    results = []
+    decoder = struct.Struct(f"{len(embedding)}f")
+    ranked = []
     for row in rows:
-        score = float(row.cosine_similarity) if hasattr(row, 'cosine_similarity') and row.cosine_similarity else 0
-        if score >= config.min_score:
-            results.append(RetrievalResult(
-                chunk_id=row.chunk_id,
-                document_id=row.document_id,
-                document_name=row.document_name,
-                content=row.content[:2000],
-                score=score,
-            ))
-
-    return results[:config.top_k]
-
-
-async def _vector_search_fallback(
-    db: AsyncSession,
-    kb_uuids: list,
-    query_embedding: List[float],
-    config: RetrievalConfig,
-):
-    """Fallback vector search: fetch embeddings and compute cosine in Python."""
-    import struct
-    import math
-    from sqlalchemy import text
-
-    kb_placeholders = ", ".join([f"'{kid}'" for kid in kb_uuids])
-    sql = text(f"""
-        SELECT
-            dc.id as chunk_id,
-            dc.document_id,
-            d.name as document_name,
-            dc.content,
-            dc.embedding
-        FROM t_document_chunks dc
-        JOIN t_documents d ON d.id = dc.document_id
-        JOIN t_knowledge_bases kb ON kb.id = dc.knowledge_base_id
-        WHERE dc.knowledge_base_id IN ({kb_placeholders})
-          AND kb.status = 'active'
-          AND d.status = 'active'
-          AND (d.valid_until IS NULL OR d.valid_until >= (CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Shanghai')::date)
-          AND dc.embedding IS NOT NULL
-          AND length(dc.content) > 10
-    """)
-
-    result = await db.execute(sql)
-    rows = result.fetchall()
-
-    # Compute cosine similarity in Python
-    scored_rows = []
-    for row in rows:
-        if row.embedding:
-            # Unpack embedding bytes to floats
-            num_floats = len(row.embedding) // 4
-            doc_embedding = list(struct.unpack(f'{num_floats}f', row.embedding))
-
-            # Compute cosine similarity
-            dot_product = sum(a * b for a, b in zip(query_embedding, doc_embedding))
-            norm_a = math.sqrt(sum(a * a for a in query_embedding))
-            norm_b = math.sqrt(sum(b * b for b in doc_embedding))
-            similarity = dot_product / (norm_a * norm_b) if norm_a > 0 and norm_b > 0 else 0
-
-            scored_rows.append((row, similarity))
-
-    # Sort by similarity
-    scored_rows.sort(key=lambda x: x[1], reverse=True)
-
-    # Wrap as mock rows with cosine_similarity attribute
-    class MockRow:
-        pass
-
-    mock_rows = []
-    for row, sim in scored_rows[:config.top_k * 2]:
-        mock = MockRow()
-        mock.chunk_id = row.chunk_id
-        mock.document_id = row.document_id
-        mock.document_name = row.document_name
-        mock.content = row.content
-        mock.cosine_similarity = sim
-        mock_rows.append(mock)
-
-    return mock_rows
+        if not row.embedding or len(row.embedding) != decoder.size:
+            continue
+        vector = decoder.unpack(row.embedding)
+        norm = math.hypot(*vector)
+        if norm == 0 or not math.isfinite(norm):
+            continue
+        score = sum(a * b for a, b in zip(embedding, vector, strict=True)) / (query_norm * norm)
+        if math.isfinite(score) and score >= config.min_score:
+            ranked.append((row, min(score, 1.0)))
+    ranked.sort(key=lambda match: match[1], reverse=True)
+    matches = ranked[:config.top_k]
+    counts = {
+        "matched_count": len(ranked),
+        "selected_count": len(matches),
+        "truncated": len(matches) < len(ranked),
+    }
+    return [
+        RetrievalResult(row.chunk_id, row.document_id, row.document_name, row.content[:2000], score,
+                        {**chunk_metadata(row.chunk_metadata), **counts})
+        for row, score in matches
+    ]
 
 
 async def index_document(
@@ -506,7 +327,6 @@ async def index_document(
     if not doc:
         return 0
     from cortexa.data.doc_storage import load_document_content
-    from starlette.concurrency import run_in_threadpool
     content = await run_in_threadpool(load_document_content, str(doc.id))
     content = content if content is not None else doc.content or ''
     if not content.strip() or (doc.metadata_json or {}).get('encoding') == 'base64' or content.startswith('JVBER'):
@@ -576,45 +396,15 @@ async def classify_knowledge_bases(
     Returns:
         Tuple of (public_kb_ids, agent_specific_kb_ids).
     """
-    import uuid as uuid_lib
-    from sqlalchemy import text
-
-    if not kb_ids:
-        return [], []
-
-    # Filter valid UUIDs
-    valid_ids = []
-    for kid in kb_ids:
-        try:
-            valid_ids.append(str(uuid_lib.UUID(kid)))
-        except (ValueError, AttributeError):
-            continue
-
+    valid_ids = valid_knowledge_base_ids(kb_ids)
     if not valid_ids:
         return [], []
 
-    id_placeholders = ", ".join([f"'{kid}'" for kid in valid_ids])
-    sql = text(f"""
-        SELECT id::text, agent_id
-        FROM t_knowledge_bases
-        WHERE id IN ({id_placeholders})
-          AND status = 'active'
-    """)
-
-    result = await db.execute(sql)
-    rows = result.fetchall()
-
-    public_ids = []
-    agent_ids = []
-
-    for row in rows:
-        kb_id_str = row[0]
-        agent_id = row[1]
-        if agent_id is None:
-            public_ids.append(kb_id_str)
-        else:
-            agent_ids.append(kb_id_str)
-
+    rows = (await db.execute(select(KnowledgeBase.id, KnowledgeBase.agent_id).where(
+        KnowledgeBase.id.in_(valid_ids), KnowledgeBase.status == "active"
+    ))).all()
+    public_ids = [str(kb_id) for kb_id, agent_id in rows if agent_id is None]
+    agent_ids = [str(kb_id) for kb_id, agent_id in rows if agent_id is not None]
     return public_ids, agent_ids
 
 
@@ -623,7 +413,7 @@ async def retrieve_with_priority(
     knowledge_base_ids: List[str],
     query_text: str,
     top_k: int = 5,
-    min_score: float = 0.1,
+    min_score: float = 0.0,
     strategy: str = "bm25",
     config: RetrievalConfig | None = None,
     public_boost: float = 0.15,
@@ -699,22 +489,7 @@ async def retrieve_with_priority(
             r.metadata["original_score"] = r.score
         all_results.extend(agent_results)
 
-    # Deduplicate by content similarity (same content from different KBs)
     seen_contents: dict[str, RetrievalResult] = {}
-    for r in all_results:
-        # Use first 200 chars as content key for dedup
-        content_key = r.content[:200].strip()
-        if content_key in seen_contents:
-            existing = seen_contents[content_key]
-            # Keep the one with higher score (public KB wins on tie)
-            if r.score > existing.score:
-                seen_contents[content_key] = r
-        else:
-            seen_contents[content_key] = r
-
-    # Sort by score (public KB results will rank higher due to boost)
-    grades = {'DIRECT': 0, 'RELATED': 1, 'BACKGROUND': 2}
-    merged = sorted(seen_contents.values(), key=lambda x: (
-        grades.get((x.metadata or {}).get('evidence_grade'), 3), -x.score))
-
-    return merged[:top_k]
+    for result in sorted(all_results, key=lambda item: item.score, reverse=True):
+        seen_contents.setdefault(result.content, result)
+    return list(seen_contents.values())[:top_k]

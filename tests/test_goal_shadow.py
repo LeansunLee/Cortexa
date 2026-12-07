@@ -120,7 +120,7 @@ def stream_fixture(monkeypatch, *, enabled, debug=False, can_operate=False, prox
     """All external boundaries mocked; never connects to any database/model/provider."""
     from cortexa.api import conversations as api
     from cortexa.db.models import Agent, Conversation, Workspace
-    from cortexa.security.access import current_actor
+    from cortexa.security.access import Actor, current_actor
 
     agent = Agent(
         id=uuid.uuid4(),
@@ -170,6 +170,9 @@ def stream_fixture(monkeypatch, *, enabled, debug=False, can_operate=False, prox
             return conv.id
 
     class Model:
+        def bind_tools(self, tools):
+            return self
+
         async def astream(self, messages):
             calls.append(messages)
             yield AIMessageChunk(
@@ -180,13 +183,14 @@ def stream_fixture(monkeypatch, *, enabled, debug=False, can_operate=False, prox
                 await asyncio.Event().wait()
 
     monkeypatch.setattr(api, "async_session_factory", Session)
+    monkeypatch.setattr("cortexa.conversation.questions.async_session_factory", Session)
     monkeypatch.setattr(api, "shadow_enabled", lambda path: enabled)
     monkeypatch.setattr(api, "_conversation_debug_enabled", lambda: debug)
     monkeypatch.setattr(api, "organization_reference", AsyncMock(return_value=[]))
     monkeypatch.setattr(api, "_load_agent_capabilities", AsyncMock(return_value=[]))
     monkeypatch.setattr("cortexa.tools.web_search.load_search_tools", AsyncMock(return_value=[]))
     monkeypatch.setattr("cortexa.memory.integration.register_extraction", AsyncMock())
-    monkeypatch.setattr("cortexa.config.llm_providers.create_llm", lambda name: Model())
+    monkeypatch.setattr("cortexa.config.llm_providers.create_llm", lambda name, config_path=None: Model())
     monkeypatch.setattr(
         "cortexa.collaboration.background.prepare_proxy_resolution_context", AsyncMock(return_value=[])
     )
@@ -195,7 +199,16 @@ def stream_fixture(monkeypatch, *, enabled, debug=False, can_operate=False, prox
         AsyncMock(return_value={"success": True, "output_data": {"answer": "原有回答"}, "duration_ms": 1}),
     )
     monkeypatch.setattr("cortexa.security.debug_preferences.debug_enabled", lambda user_id: True)
-    actor = SimpleNamespace(user_id=uuid.uuid4(), has=lambda code: can_operate)
+    actor = Actor(user_id=uuid.uuid4(), username="tester", superadmin=False, must_change=False, version=1)
+    actor.workspace_id = agent.workspace_id
+    actor.memberships[agent.workspace_id] = {
+        "id": uuid.uuid4(),
+        "permissions": {"agent.use", *({"conversation.debug"} if can_operate else set())},
+        "role_ids": [],
+        "all_agents": True,
+        "agent_ids": [],
+    }
+    conv.owner_user_id = actor.user_id
 
     async def run():
         from cortexa.api.schemas import ConversationMessageCreate

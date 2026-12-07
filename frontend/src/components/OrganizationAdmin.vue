@@ -33,7 +33,7 @@
             <label>组织编码<input v-model.trim="form.code" maxlength="80" placeholder="可选，空间内唯一" /></label>
             <label>上级部门<SearchSelect aria-label="上级部门" v-model="form.parent_id" :options="parentOptions" /></label>
             <label>类型<SearchSelect aria-label="类型" v-model="form.type" :options="[{value:'department',label:'部门'},{value:'team',label:'小组'}]" /></label>
-            <label>部门负责人<SearchSelect aria-label="部门负责人" v-model="form.manager_user_id" :options="managerOptions" /></label>
+            <label>部门负责人<SearchSelect aria-label="部门负责人" v-model="form.manager_user_id" :options="managerOptions" /><small>用于派发工作时的「上级验收」；未设置时由负责人本人验收。</small></label>
             <label>排序<input v-model.number="form.sort_order" type="number" min="0" max="100000" required /></label>
             <label>状态<SearchSelect aria-label="状态" v-model="form.status" :options="[{value:'active',label:'有效'},{value:'disabled',label:'停用'}]" /></label>
           </template>

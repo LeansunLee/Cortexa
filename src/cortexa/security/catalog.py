@@ -23,8 +23,6 @@ SPACE = {
     "knowledge.use": "使用知识库",
     "data.manage": "管理数据源与数据能力",
     "tools.manage": "管理工具",
-    "workflows.manage": "管理工作流",
-    "tasks.manage": "管理自己的任务",
     "memory.manage": "提交工作成果记忆沉淀",
 }
 PERMISSIONS = {**SYSTEM, **SPACE}

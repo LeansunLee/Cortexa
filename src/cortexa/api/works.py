@@ -2,7 +2,7 @@
 
 import io
 import uuid
-from datetime import UTC, datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, Query, UploadFile
@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.concurrency import run_in_threadpool
 
 from cortexa.api.deps import get_db
+from cortexa.organization.service import expand_unit_members
 from cortexa.security.access import require, require_agent_use
 from cortexa.security.models import Membership, User
 from cortexa.work import candidates
@@ -22,6 +23,7 @@ from cortexa.work.schemas import (
     KnowledgeInput,
     MemoryInput,
     ReviewInput,
+    WorkBatchInput,
     WorkInput,
     WorkLogInput,
     WorkLogUpdate,
@@ -121,6 +123,53 @@ async def assignee_recommendations(payload: RecommendationInput, db: AsyncSessio
     return await recommend(db, payload.model_dump())
 
 
+MAX_BATCH_WORKS = 200
+
+
+@router.post("/works/batch", status_code=201)
+async def create_works_batch(payload: WorkBatchInput, db: AsyncSession = Depends(get_db)):
+    """Dispatch the same work to every active member of the selected departments."""
+    a = s.actor()
+    targets, invalid, skipped = await expand_unit_members(db, payload.unit_ids)
+    if invalid:
+        names = "、".join(item["name"] for item in invalid)
+        raise HTTPException(422, f"部门已停用或不存在：{names}")
+    if not targets:
+        raise HTTPException(422, "所选部门（含下级）没有有效成员")
+    if len(targets) > MAX_BATCH_WORKS:
+        raise HTTPException(422, f"单次最多派发 {MAX_BATCH_WORKS} 件工作，请缩小部门范围")
+    reviewer = None
+    if payload.reviewer_mode == "user":
+        reviewer = payload.reviewer_id or a.user_id
+        await s.member(db, reviewer)
+    if payload.project_id:
+        from cortexa.projects.service import get as project_get
+
+        await project_get(db, payload.project_id, active=True, lock=True)
+    works = []
+    for person in targets:
+        works.append(
+            await s.create(
+                db,
+                WorkInput(
+                    project_id=payload.project_id,
+                    title=payload.title,
+                    goal=payload.goal,
+                    description=payload.description,
+                    deliverable_requirement=payload.deliverable_requirement,
+                    assignee_type="human",
+                    assignee_id=person["user_id"],
+                    reviewer_mode=payload.reviewer_mode,
+                    reviewer_id=reviewer,
+                    priority=payload.priority,
+                    due_at=payload.due_at,
+                    planned_start_at=payload.planned_start_at,
+                ),
+            )
+        )
+    return {"count": len(works), "work_ids": [work.id for work in works], "skipped": skipped}
+
+
 @router.get("/works/{work_id}")
 async def detail(work_id: uuid.UUID, db: AsyncSession = Depends(get_db)):
     return await s.output(db, await s.get_work(db, work_id))
@@ -132,6 +181,9 @@ async def edit(work_id: uuid.UUID, payload: WorkInput, db: AsyncSession = Depend
     s.allowed(w, "edit")
     previous_project = w.project_id
     data = payload.model_dump()
+    reviewer_mode = data.pop("reviewer_mode", "user")
+    if reviewer_mode == "supervisor":
+        raise HTTPException(422, "编辑工作只能指定具体验收人")
     if "project_id" not in payload.model_fields_set:
         data["project_id"] = w.project_id
     if w.project_id and data["project_id"] != w.project_id:

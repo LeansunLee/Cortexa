@@ -439,37 +439,54 @@ async def load_search_tools(agent, db, query="", sources=None):
     return [make_search_tool(sources, policy, search_cfg)]
 
 
-async def invoke_with_tools(model, messages, tools, usage=None, required_tools=None, question_agent=None):
-    """Bounded tool loop with optional mandatory first-turn business grounding."""
-    from langchain_core.messages import ToolMessage
+async def invoke_with_tools(model, messages, tools, usage=None, required_tools=None, question_agent=None, sources=None):
+    """Bounded tool loop with business grounding verified before the final answer."""
+    from langchain_core.messages import AIMessage, ToolMessage
     from cortexa.tools.runtime import (
-        bind_tools_for_first_response,
         grounding_failure_message,
-        called_required_tool,
+        grounding_nudge_message,
         promote_text_tool_calls,
     )
     history = list(messages)
     bound = model.bind_tools(tools) if tools else model
     required_tools = list(required_tools or [])
-    first_bound = bind_tools_for_first_response(model, tools, required_tools) if tools else model
-    for iteration in range(4):
-        if iteration == 3:
+    required_names = {tool.name for tool in required_tools}
+    business_satisfied = not required_names
+    grounding_nudged = False
+    for iteration in range(5):
+        if iteration == 4:
             history.append({"role": "user", "content": "本轮工具预算已结束，请仅根据已返回的结果给出最终回答；若结果不足则明确说明，不再发起工具调用。"})
-        active_model = first_bound if iteration == 0 else (model if iteration == 3 else bound)
-        response = await active_model.ainvoke(history)
+        response = await bound.ainvoke(history)
         response = promote_text_tool_calls(response, tools)
         if usage is not None:
             usage.add(response)
-        if iteration == 0 and required_tools and not called_required_tool(response, required_tools):
-            from langchain_core.messages import AIMessage
-            return AIMessage(content=grounding_failure_message(tools))
-        if not getattr(response, "tool_calls", None):
-            return response
+        calls = getattr(response, "tool_calls", None) or []
+        if not calls:
+            # A knowledge or memory lookup may come first; the required
+            # business query is still enforced before an answer grounded in
+            # live data is returned.
+            if required_names and not business_satisfied and not grounding_nudged and iteration < 3:
+                grounding_nudged = True
+                history.append({"role": "system", "content": grounding_nudge_message(required_tools)})
+                nudge_tools = [*required_tools, *[tool for tool in tools if tool.name == "ask_user"]]
+                response = await model.bind_tools(nudge_tools).ainvoke(history)
+                response = promote_text_tool_calls(response, tools)
+                if usage is not None:
+                    usage.add(response)
+                if not getattr(response, "tool_calls", None):
+                    return AIMessage(content=grounding_failure_message(tools))
+                calls = response.tool_calls
+            else:
+                if required_names and not business_satisfied:
+                    return AIMessage(content=grounding_failure_message(tools))
+                return response
         history.append(response)
         by_name = {tool.name: tool for tool in tools}
-        for call in response.tool_calls:
+        for call in calls:
             tool = by_name.get(call["name"])
             result = await tool.ainvoke(call["args"]) if tool else {"error": "工具不可用"}
+            if call["name"] in required_names:
+                business_satisfied = True
             history.append(ToolMessage(content=json.dumps(result, ensure_ascii=False), tool_call_id=call["id"]))
             if question_agent is not None and isinstance(result, dict) and result.get('user_question'):
                 from cortexa.conversation.questions import UserQuestionPause, question
@@ -477,5 +494,6 @@ async def invoke_with_tools(model, messages, tools, usage=None, required_tools=N
                 finished = {m.tool_call_id for m in history if isinstance(m, ToolMessage)}
                 history.extend(ToolMessage(content='未执行：等待用户回答。',tool_call_id=c['id']) for c in response.tool_calls if c['id'] not in finished)
                 raise UserQuestionPause(question(result['user_question'],question_agent),
-                    {'engine':'llm','agent_id':str(question_agent.id),'messages':serialize_messages(history),'remaining_iterations':2-iteration})
+                    {'engine':'llm','agent_id':str(question_agent.id),'messages':serialize_messages(history),
+                     'remaining_iterations':2-iteration, **({'sources': [dict(item) for item in sources]} if sources else {})})
     raise RuntimeError("工具调用未能完成，请缩小问题范围")

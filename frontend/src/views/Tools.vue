@@ -7,54 +7,54 @@
         <button class="btn btn-primary btn-sm" @click="openCreate">+ 注册工具</button>
       </div>
     </div>
-    <p class="page-hint">外部工具经 manifest 注册后即可绑定到智能体；执行走服务端代理，凭证加密存储、不进入提示词与日志。工具返回内容按不可信数据处理。</p>
-
     <div v-if="tools.length === 0" class="empty-hint">暂无注册工具。联网搜索为内置工具，可在智能体编辑页开启。</div>
 
-    <div v-for="tool in tools" :key="tool.id" class="card">
-      <div class="card-header">
-        <div>
-          <div class="card-name">
-            <span :class="['type-badge', 'provider-' + tool.provider_type]">{{ providerLabel(tool.provider_type) }}</span>
-            {{ tool.name }}
-            <span v-if="tool.status === 'disabled'" class="status-badge status-disabled">已停用</span>
-            <span v-else class="status-badge status-active">启用</span>
-            <span :class="['health-badge', 'health-' + tool.health_status]">{{ healthLabel(tool.health_status) }}</span>
-          </div>
-          <div class="card-meta">{{ tool.description }}</div>
-          <div class="card-meta mono">{{ endpointSummary(tool) }}</div>
+    <article v-for="tool in tools" :key="tool.id" class="tool-card">
+      <div class="tool-title">
+        <h4 class="tool-name">{{ tool.name }}</h4>
+        <span class="tool-type">{{ providerLabel(tool.provider_type) }}</span>
+        <span class="tool-state" :class="{ off: tool.status === 'disabled' }">
+          <span class="state-dot"></span>{{ tool.status === 'disabled' ? '已停用' : '启用' }}
+        </span>
+        <span v-if="tool.health_status === 'healthy'" class="tool-health">健康</span>
+        <span v-else-if="tool.health_status === 'unhealthy'" class="tool-health bad">异常</span>
+      </div>
+      <p class="tool-desc">{{ tool.description }}</p>
+      <p class="tool-endpoint">{{ endpointSummary(tool) }}</p>
+
+      <div v-if="tool.name === 'web_search' && (searchMeta || sitePolicyFor(tool))" class="tool-config">
+        <div v-if="searchMeta" class="config-row">
+          <span class="config-label">搜索服务</span>
+          <span class="config-value">{{ searchMetaSummary() }}</span>
         </div>
-        <div class="card-actions" v-if="tool.provider_type !== 'builtin'">
-          <button class="btn btn-ghost btn-sm" @click="testTool(tool)"><Zap :size="14" /> 测连</button>
-          <button class="btn btn-ghost btn-sm" @click="openBind(tool)"><Plug :size="14" /> 绑定</button>
-          <button class="btn btn-ghost btn-sm" @click="openEdit(tool)"><Edit :size="14" /> 编辑</button>
-          <button class="btn btn-ghost btn-sm" @click="toggleStatus(tool)">{{ tool.status === 'active' ? '停用' : '启用' }}</button>
-          <button class="btn btn-danger btn-sm" @click="deleteTool(tool.id)">删除</button>
+        <div v-if="sitePolicyFor(tool)" class="config-row">
+          <span class="config-label">站点收敛</span>
+          <span class="config-value" :title="sitePolicyFor(tool).domains?.join('、')">{{ sitePolicySummary(tool) }}</span>
         </div>
-        <div class="card-actions" v-else>
-          <span class="builtin-note">内置工具 · 在智能体编辑页管理</span>
+      </div>
+
+      <div v-if="tool._testResult" :class="['test-result', tool._testResult.ok ? 'success' : 'error']">
+        {{ tool._testResult.detail }}<template v-if="tool._testResult.latency_ms != null"> · {{ tool._testResult.latency_ms }}ms</template>
+      </div>
+
+      <div class="tool-actions">
+        <template v-if="tool.provider_type === 'builtin'">
           <button v-if="tool.name === 'web_search'" class="btn btn-ghost btn-sm" @click="openSearchConfig(tool)">
             <SlidersHorizontal :size="14" /> 搜索服务
           </button>
           <button v-if="tool.name === 'web_search'" class="btn btn-ghost btn-sm" @click="openSitePolicy(tool)">
             <ShieldCheck :size="14" /> 站点收敛
           </button>
-        </div>
-        <div v-if="tool.name === 'web_search' && searchMeta" class="policy-line">
-          搜索服务：{{ searchProviderLabel(searchMeta.provider) }} · 博查 Key {{ searchMeta.bocha_key_set ? '已设置' : '未设置' }}<template v-if="searchMeta.tavily_key_set"> · Tavily Key 已设置</template>
-        </div>
-        <div v-if="tool.name === 'web_search' && sitePolicyFor(tool)" class="policy-line">
-          站点收敛：{{ policyModeLabel(sitePolicyFor(tool).mode) }}
-          <template v-if="sitePolicyFor(tool).domains?.length">
-            · {{ sitePolicyFor(tool).domains.slice(0, 6).join('、') }}
-            <template v-if="sitePolicyFor(tool).domains.length > 6"> 等 {{ sitePolicyFor(tool).domains.length }} 个</template>
-          </template>
-        </div>
+        </template>
+        <template v-else>
+          <button class="btn btn-ghost btn-sm" @click="testTool(tool)"><Zap :size="14" /> 测连</button>
+          <button class="btn btn-ghost btn-sm" @click="openBind(tool)"><Plug :size="14" /> 绑定</button>
+          <button class="btn btn-ghost btn-sm" @click="openEdit(tool)"><Edit :size="14" /> 编辑</button>
+          <button class="btn btn-ghost btn-sm" @click="toggleStatus(tool)">{{ tool.status === 'active' ? '停用' : '启用' }}</button>
+          <button class="btn btn-danger btn-sm" @click="deleteTool(tool.id)">删除</button>
+        </template>
       </div>
-      <div v-if="tool._testResult" :class="['test-result', tool._testResult.ok ? 'success' : 'error']">
-        {{ tool._testResult.detail }}<template v-if="tool._testResult.latency_ms != null"> · {{ tool._testResult.latency_ms }}ms</template>
-      </div>
-    </div>
+    </article>
 
     <!-- 站点收敛弹窗（联网搜索） -->
     <div v-if="showSitePolicy" class="modal-overlay" @click.self="showSitePolicy = false">
@@ -375,6 +375,14 @@ const policies = ref({})
 
 const policyModeLabel = (mode) => ({ unrestricted: '不限', allowlist: '白名单', blocklist: '黑名单' }[mode] || '不限')
 const sitePolicyFor = (tool) => policies.value[tool.id] || null
+const sitePolicySummary = (tool) => {
+  const p = sitePolicyFor(tool)
+  if (!p) return ''
+  const domains = p.domains || []
+  const mode = policyModeLabel(p.mode)
+  if (!domains.length) return mode
+  return `${mode} · ${domains.slice(0, 5).join('、')}${domains.length > 5 ? ` 等 ${domains.length} 个` : ''}`
+}
 
 function openSitePolicy(tool) {
   policyError.value = ''
@@ -417,6 +425,18 @@ const policyToolId = ref('')
 // ---- 联网搜索：搜索服务配置 ----
 const SEARCH_PROVIDER_LABELS = { '': '跟随服务器配置', searxng: 'SearXNG（自建）', bocha: '博查', tavily: 'Tavily' }
 const searchProviderLabel = (p) => SEARCH_PROVIDER_LABELS[p] || p || '跟随服务器配置'
+const searchMetaSummary = () => {
+  const meta = searchMeta.value
+  if (!meta) return ''
+  const parts = [searchProviderLabel(meta.provider)]
+  if (meta.provider === 'bocha') parts.push(`Key ${meta.bocha_key_set ? '已设置' : '未设置'}`)
+  else if (meta.provider === 'tavily') parts.push(`Key ${meta.tavily_key_set ? '已设置' : '未设置'}`)
+  else {
+    if (meta.bocha_key_set) parts.push('博查 Key 已设置')
+    if (meta.tavily_key_set) parts.push('Tavily Key 已设置')
+  }
+  return parts.join(' · ')
+}
 const showSearchCfg = ref(false)
 const searchCfgToolId = ref('')
 const searchMeta = ref(null)
@@ -512,7 +532,6 @@ const showToast = (msg, type = 'success') => {
 }
 
 const providerLabel = type => ({ builtin: '内置', http: 'HTTP', mcp: 'MCP' })[type] || type
-const healthLabel = status => ({ healthy: '健康', unhealthy: '异常', unknown: '未测' })[status] || status
 const endpointSummary = tool => {
   if (tool.provider_type === 'http') return `${tool.endpoint?.method || 'POST'} ${tool.endpoint?.url || ''}`
   if (tool.provider_type === 'mcp') return `MCP ${tool.endpoint?.url || ''}`
@@ -706,56 +725,55 @@ onMounted(() => { loadTools(); loadAgents() })
 
 <style scoped>
 .tools-page { max-width: 900px; }
-.section-header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px; }
+.section-header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 18px; }
 .section-header h3 { margin: 0; }
 .header-actions { display: flex; gap: 8px; }
 .page-hint { color: var(--text-secondary, #888); font-size: 12px; margin: 4px 0 16px; }
 .empty-hint { color: var(--text-secondary, #888); padding: 32px 0; text-align: center; }
-.card { border: 1px solid var(--border-color, #e5e7eb); border-radius: 10px; padding: 14px 16px; margin-bottom: 12px; background: var(--card-bg, #fff); }
-.card-header { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; }
-.card-name { font-weight: 600; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-.card-meta { color: var(--text-secondary, #888); font-size: 12px; margin-top: 4px; }
+.tool-card { border: 1px solid var(--border); border-radius: 12px; padding: 16px 18px; margin-bottom: 10px; background: var(--surface); }
+.tool-title { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
+.tool-name { margin: 0; font-size: 14px; font-weight: 600; color: var(--text); }
+.tool-type { padding: 2px 7px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface2); color: var(--text3); font-size: 11px; font-weight: 600; letter-spacing: .02em; }
+.tool-state { display: inline-flex; align-items: center; gap: 5px; color: var(--text2); font-size: 12px; }
+.state-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--success); }
+.tool-state.off .state-dot { background: var(--text3); }
+.tool-health { color: var(--text3); font-size: 12px; }
+.tool-health.bad { color: var(--danger); }
+.tool-desc { margin: 8px 0 0; color: var(--text2); font-size: 13px; line-height: 1.6; }
+.tool-endpoint { margin: 6px 0 0; color: var(--text3); font-family: ui-monospace, monospace; font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
+.tool-config { display: grid; gap: 6px; margin-top: 12px; padding: 10px 12px; border-radius: 8px; background: var(--surface2); }
+.config-row { display: grid; grid-template-columns: 64px minmax(0, 1fr); gap: 10px; align-items: baseline; font-size: 12px; }
+.config-label { color: var(--text3); }
+.config-value { min-width: 0; overflow: hidden; color: var(--text2); text-overflow: ellipsis; white-space: nowrap; }
+.tool-actions { display: flex; justify-content: flex-end; gap: 6px; flex-wrap: wrap; margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--border); }
 .mono { font-family: ui-monospace, monospace; }
-.card-actions { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
-.builtin-note { color: var(--text-secondary, #888); font-size: 12px; }
-.policy-line{margin-top:10px;padding:8px 12px;border:1px solid var(--border);border-radius:8px;font-size:12px;color:var(--text-secondary, #888)}
 .domain-tags{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px}
-.domain-tag{display:inline-flex;align-items:center;gap:6px;padding:4px 8px;border-radius:6px;background:var(--surface-2,#f3f4f6);font-size:12px}
+.domain-tag{display:inline-flex;align-items:center;gap:6px;padding:4px 8px;border-radius:6px;background:var(--surface2);font-size:12px}
 .domain-tag button{border:0;background:none;cursor:pointer;color:inherit;padding:0 2px}
 .policy-presets{display:flex;gap:8px;margin-top:8px;flex-wrap:wrap}
 .key-row{display:flex;gap:8px;align-items:center}
 .key-row input{flex:1;min-width:0}
-.type-badge { font-size: 11px; padding: 1px 7px; border-radius: 999px; color: #fff; }
-.provider-http { background: #3b82f6; }
-.provider-mcp { background: #8b5cf6; }
-.provider-builtin { background: #6b7280; }
-.status-badge { font-size: 11px; padding: 1px 7px; border-radius: 999px; }
-.status-active { background: #dcfce7; color: #15803d; }
-.status-disabled { background: #f3f4f6; color: #6b7280; }
-.health-badge { font-size: 11px; padding: 1px 7px; border-radius: 999px; background: #f3f4f6; color: #6b7280; }
-.health-healthy { background: #dcfce7; color: #15803d; }
-.health-unhealthy { background: #fee2e2; color: #b91c1c; }
-.test-result { margin-top: 10px; padding: 6px 10px; border-radius: 8px; font-size: 12px; }
-.test-result.success { background: #dcfce7; color: #15803d; }
-.test-result.error { background: #fee2e2; color: #b91c1c; }
-.modal-overlay { position: fixed; inset: 0; background: rgba(0,0,0,.4); display: flex; align-items: center; justify-content: center; z-index: 50; }
-.modal { background: var(--card-bg, #fff); border-radius: 12px; padding: 20px 22px; width: 520px; max-height: 85vh; overflow-y: auto; }
-.modal-wide { width: 680px; }
+.test-result { margin-top: 10px; padding: 8px 10px; border-radius: 8px; font-size: 12px; line-height: 1.5; }
+.test-result.success { background: var(--success-bg); color: var(--success); }
+.test-result.error { background: var(--danger-bg); color: var(--danger); }
+.modal-overlay { position: fixed; inset: 0; background: var(--overlay); display: flex; align-items: center; justify-content: center; z-index: 50; padding: 20px; }
+.modal { width: min(520px, 100%); max-height: 85vh; overflow-y: auto; padding: 20px 22px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface-dialog); color: var(--text); box-shadow: var(--shadow-dialog); }
+.modal-wide { width: min(680px, 100%); }
 .modal-heading { display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; }
 .modal-heading h3 { margin: 0; }
-.modal-close { border: none; background: none; font-size: 18px; cursor: pointer; color: var(--text-secondary, #888); }
+.modal-close { border: none; background: none; font-size: 20px; cursor: pointer; color: var(--text2); }
 .form-group { margin-bottom: 12px; flex: 1; }
-.form-group label { display: block; font-size: 13px; margin-bottom: 4px; }
-.form-group input, .form-group textarea, .select-field { width: 100%; box-sizing: border-box; border: 1px solid var(--border-color, #d1d5db); border-radius: 8px; padding: 7px 10px; font-size: 13px; background: var(--input-bg, #fff); color: var(--text-primary, #111); }
+.form-group label { display: block; margin-bottom: 4px; color: var(--text2); font-size: 13px; font-weight: 500; }
+.form-group input, .form-group textarea, .select-field { width: 100%; box-sizing: border-box; border: 1px solid var(--border); border-radius: var(--radius-xs); padding: 8px 10px; background: var(--surface); color: var(--text); font: inherit; font-size: 13px; }
 .form-row { display: flex; gap: 12px; }
 .form-narrow { flex: 0 0 auto; width: 160px; }
-.form-group small { color: var(--text-secondary, #888); }
-.secret-note { color: #15803d; font-size: 12px; }
+.form-group small { color: var(--text3); }
+.secret-note { color: var(--success); font-size: 12px; }
 .checkbox-row { display: flex; align-items: center; gap: 6px; font-size: 13px; margin: 6px 0; }
 .param-row { display: flex; gap: 8px; align-items: center; margin-bottom: 6px; }
 .param-input { flex: 1; min-width: 0; }
 .param-desc { flex: 2; }
 .param-required { flex: 0 0 auto; white-space: nowrap; }
 .modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
-.error-msg { background: #fee2e2; color: #b91c1c; padding: 8px 10px; border-radius: 8px; font-size: 12px; margin-top: 8px; white-space: pre-wrap; }
+.error-msg { margin-top: 8px; padding: 8px 10px; border-radius: 8px; background: var(--danger-bg); color: var(--danger); font-size: 12px; white-space: pre-wrap; }
 </style>

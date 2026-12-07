@@ -222,8 +222,9 @@
                     <template v-if="msg.metadata_json.stats.duration_ms"><span class="meta-sep">·</span>{{ formatDuration(msg.metadata_json.stats.duration_ms) }}</template>
                     <template v-if="msg.metadata_json.stats.model"><span class="meta-sep">·</span>{{ msg.metadata_json.stats.model }}</template>
                   </span>
-                  <button class="action-btn" @click="copyMessage(msg.content, i)" title="复制">
+                  <button class="action-btn" @click="copyMessage(msg.content, i)" :title="copyFailedIdx === i ? '复制失败' : '复制'">
                     <Check v-if="copiedIdx === i" :size="14" class="copy-ok" />
+                    <AlertCircle v-else-if="copyFailedIdx === i" :size="14" class="copy-fail" />
                     <Copy v-else :size="14" />
                   </button>
                   <button v-if="msg.role === 'assistant' && msg.content" class="action-btn" title="导出为 Markdown 文档" @click="exportMessage(msg)">
@@ -345,14 +346,14 @@
 
           <p v-if="curSession?.draftError" class="msg-error-bar">{{ curSession.draftError }}</p>
           <div class="chat-input-wrap">
-            <CollaborationComposer :autonomous="curSession?.goalEnabled && !pendingFiles.length" ref="collaborationComposerRef" @finish="chatInputRef?.focus()" :key="currentConvId" :drafts="curSession?.collaborationDrafts || []" :input="input" :conversation-id="currentConvId" :disabled="sending || streaming" @update="updateDraft" @remove="removeDraft" @move="moveDraft" />
+            <CollaborationComposer :autonomous="curSession?.goalEnabled" ref="collaborationComposerRef" @finish="chatInputRef?.focus()" :key="currentConvId" :drafts="curSession?.collaborationDrafts || []" :input="input" :conversation-id="currentConvId" :disabled="sending || streaming" @update="updateDraft" @remove="removeDraft" @move="moveDraft" />
             <AddMenu ref="addMenuRef" :key="currentConvId" :projects="curSession?.projectRefs || []" :works="curSession?.workRefs || []" :initial-project="route.query.project_id" :query="projectQuery" :disabled="sending || streaming" @update-projects="refs => curSession.projectRefs=refs" @update-works="refs => curSession.workRefs=refs" @close="closeProjectQuery" @upload="fileInput?.click()" />
             <div class="chat-input-row">
             <button class="chat-attach-btn" :disabled="sending || streaming" title="添加附件、引用项目或工作" aria-label="添加附件、引用项目或工作" @click="addMenuRef?.openMenu()"><Plus :size="18" /></button>
             <input ref="fileInput" type="file" multiple accept="image/*,.pdf,.doc,.docx,.txt,.md,.csv,.json,.xlsx,.xls,.pptx,.ppt,.zip,.rar" style="display:none" @change="handleFileSelect" />
             <textarea ref="chatInputRef" v-model="input" class="chat-input" :placeholder="currentConvAgent?.agent_type === 'proxy' ? '输入发送给外部智能体的消息' : '给智能体发送消息；@ 可邀请其他智能体'"
               @input="onTextInput" @keydown.enter.exact.prevent="handleEnterKeydown" @keydown.escape="closeMentionPopover" @paste="handlePaste" rows="1" :disabled="sending"></textarea>
-            <div v-if="currentConvAgent?.agent_type !== 'proxy'" class="chat-collaboration-mode" :title="curSession?.modeSaving ? '保存中…' : pendingFiles.length ? '含附件的消息仅使用用户明确 @ 的协作' : collaborationModeHints[curSession?.collaborationMode || 'EXPLICIT_ONLY']">
+            <div v-if="currentConvAgent?.agent_type !== 'proxy'" class="chat-collaboration-mode" :title="curSession?.modeSaving ? '保存中…' : collaborationModeHints[curSession?.collaborationMode || 'EXPLICIT_ONLY']">
               <label><span class="collaboration-mode-label">协作方式</span>
                 <SearchSelect aria-label="协作方式" :searchable="false" :model-value="curSession?.collaborationMode || 'EXPLICIT_ONLY'"
                   :options="(curSession?.allowedCollaborationModes || ['EXPLICIT_ONLY']).map(mode => ({ value: mode, label: collaborationModeLabels[mode] }))"
@@ -823,6 +824,10 @@ const addPendingFiles = (files) => {
       alert(`文件 ${file.name} 超过 20MB 限制`)
       continue
     }
+    if (pendingFiles.value.length >= 5) {
+      alert('每条消息最多 5 个附件')
+      break
+    }
     const isImage = file.type.startsWith('image/')
     const entry = { file, preview: null, uploading: false, uploaded: null, error: null }
     if (isImage) {
@@ -1100,6 +1105,7 @@ const selectConversation = async (convId) => {
       } catch (error) {
         session.streamError = '对话刷新失败，请重试：' + (error.response?.data?.detail || error.message)
       }
+      attachLiveStream(convId, session)
     }
     scrollToBottom()
     return
@@ -1114,6 +1120,7 @@ const selectConversation = async (convId) => {
     const { data } = await conversationApi.messages(convId)
     if (!removedConversations.has(convId)) session.messages = data
     await loadGoalSession(convId, session)
+    attachLiveStream(convId, session)
     scrollToBottom()
   } catch (e) {
     if (e.response?.status === 404) {
@@ -1171,6 +1178,10 @@ const stopGeneration = async () => {
     if ((session?.goalMode || session?.goal?.status === 'RUNNING') && session.goal?.goal_id) {
       const { data } = await goalApi.stop(convId, session.goal.goal_id)
       session.goal = data
+    } else {
+      // Generation is detached from this connection; ask the server to cancel
+      // it (the partial reply gets persisted) before dropping the consumer.
+      try { await conversationApi.cancelStream(convId) } catch { /* stream already gone */ }
     }
     controllers.get(convId)?.abort()
   } catch (error) { session.streamError = error.response?.data?.detail || '停止请求未确认，请刷新任务状态。' }
@@ -1258,239 +1269,37 @@ const sourceCardMeta = (src) => {
 }
 
 
-const sendMessage = async (decision = null) => {
-  const isRecovery = Boolean(decision?.goal_recover)
-  const isDecision = Boolean(decision?.question_id)
-  let convId = activeTabId.value
-  if (!convId) return
-  const session = getOrCreateSession(convId)
-  if (session.pendingQuestion && !isDecision && !isRecovery) { session.streamError = '请先回答 Agent 的问题。'; return }
-  const text = isRecovery ? '核实原会话结果并继续' : decision?.recover ? (session.pendingQuestion.answer || '核实原会话结果') : isDecision ? [...decision.selected_indices.map(i => session.pendingQuestion.options[i]), decision.text].filter(Boolean).join('\n') : session.input.trim()
-  if (session.unavailable) { session.streamError = sendErrorMessage(404); return }
-  if ((!text && pendingFiles.value.length === 0) || session.sending || session.streaming || session.modeSaving) return
-
-  if (session.isDraft) {
-    if (creatingChat.value || !agents.value.some(agent => agent.id === session.agentId)) return
-    creatingChat.value = true
-    session.sending = true
-    session.streamError = ''
-    const draftId = convId
-    try {
-      const { data } = await conversationApi.create({ agent_id: session.agentId })
-      convId = data.id
-      session.isDraft = false
-      sessions.value[convId] = session
-      delete sessions.value[draftId]
-      conversations.value.unshift(data)
-      openTabs.value.push(convId)
-      if (activeTabId.value === draftId) activeTabId.value = convId
-      showNewChat.value = false
-      newChatAgentId.value = ''
-      const draftMode = session.collaborationMode
-      await loadGoalSession(convId, session)
-      if (session.draftModeDirty && session.goalEnabled) {
-        const { data: options } = await goalApi.saveCollaborationMode(convId, draftMode)
-        session.collaborationMode = options.collaboration_mode
-        session.allowedCollaborationModes = options.allowed_collaboration_modes
-        session.draftModeDirty = false
-      }
-    } catch (error) {
-      session.streamError = (session.isDraft ? '新建对话失败，请重试：' : '对话已创建，发送前设置失败，请检查协作方式：') + (error.response?.data?.detail || error.message)
-      return
-    } finally {
-      creatingChat.value = false
-      session.sending = false
-    }
-  }
-
-  let goalMode = (isDecision || isRecovery) && Boolean(session.goal?.goal_id)
-  if (!isDecision && !isRecovery && session.goalEnabled && text && !pendingFiles.value.length) {
-    session.sending = true
-    try {
-      const { data } = await goalApi.route(convId, {
-        content: text,
-        participant_ids: (session.collaborationDrafts || []).map(d => d.agent_id),
-        has_attachments: false,
-      })
-      goalMode = Boolean(data.use_goal)
-    } catch (error) {
-      session.streamError = '消息发送前检查失败，请重试：' + (error.response?.data?.detail || error.message)
-      session.sending = false
-      return
-    }
-    session.sending = false
-  }
-  const newTopic = /^(?:另一个|另外|新问题|新任务|重新开始)/.test(text)
-  const continuing = !isDecision && session.goalEnabled && !pendingFiles.value.length && session.goal?.status === 'WAITING' && !newTopic
-  if (continuing) goalMode = true
-  session.goalMode = goalMode
-  if (session.goal?.status === 'WAITING' && newTopic) {
-    session.goal = null
-    session.goalCandidates = []
-  }
-  if (!isDecision && goalMode && session.goal?.reason === 'collaboration_approval_required') { session.draftError = '请先选择本次允许协作的 Agent。'; return }
-  if (goalMode && !isRecovery && ['COMPLETE', 'BLOCKED', 'FAILED'].includes(session.goal?.status)) {
-    session.goal = null
-    session.goalCandidates = []
-    session.pendingGoalRequest = null
-  }
-  if (goalMode && session.goal?.status === 'RUNNING' && !session.goal.recovery_allowed) {
-    await refreshGoal(convId, session)
-    if (session.goal?.status === 'RUNNING' && !session.goal.recovery_allowed) {
-      session.streamError = '上一项任务仍在进行，请稍后再试。'
-      return
-    }
-  }
-  const drafts = isRecovery ? [] : session.collaborationDrafts || []
-  const mentioned = [...text.matchAll(/@([^\s@]+)/g)].map(m => m[1])
-  if (currentConvAgent.value?.agent_type !== 'proxy' && mentioned.some(name => !drafts.some(d => d.name === name))) {
-    session.draftError = '请从 @ 候选列表选择协作 Agent，确认每个 Agent 都有任务卡。'; return
-  }
-  if (drafts.length > (goalMode ? 5 : 3)) { session.draftError = `每轮最多邀请 ${goalMode ? 5 : 3} 个 Agent`; return }
-  if (!goalMode && drafts.some((d, i) => d.depends_on.some(id => !drafts.slice(0,i).some(prior => prior.agent_id === id)))) {
-    session.draftError = '请修正已移除的协作依赖。'; return
-  }
-  const emptyDraft = !goalMode && drafts.find(d => !d.task.trim())
-  if (emptyDraft) {
-    session.draftError = `请在 ${emptyDraft.name} 的卡片中填写任务，主输入框内容只用于当前 Agent。`
-    await collaborationComposerRef.value?.focusTask(emptyDraft.agent_id)
-    return
-  }
-  let goalParticipants = []
-  if (goalMode) {
-    try {
-      goalParticipants = drafts.map(d => {
-        const participant = { agent_id: d.agent_id, ...(d.task?.trim() ? { task: d.task.trim() } : {}) }
-        if (d.proxyInputsRaw?.trim()) {
-          const params = JSON.parse(d.proxyInputsRaw)
-          if (!params || typeof params !== 'object' || Array.isArray(params)) throw new Error(`${d.name} 的显式参数必须是 JSON 对象`)
-          participant.inputs = params
-        }
-        return participant
-      })
-    } catch (error) { session.draftError = '代理参数无效：' + error.message; return }
-  }
-  const collaborationDrafts = goalMode ? undefined : draftPayload(drafts, text)
-  session.draftError = ''
-
-  const submittedFiles = [...pendingFiles.value]
-  // Upload pending files first
-  let attachments = []
-  if (!isDecision && !isRecovery && pendingFiles.value.length > 0) {
-    session.sending = true
-    attachments = await uploadPendingFiles(convId)
-    // Filter out failed uploads
-    attachments = attachments.filter(a => a)
-    pendingFiles.value = []
-  }
-
-  const displayText = text || (attachments.length > 0 ? '请查看我上传的附件' : '')
-  if (!displayText && attachments.length === 0) return
-
-  let endpoint = `${APP_BASE}/api/conversations/${convId}/messages/stream`
-  const projectIds = (session.projectRefs || []).map(p=>p.id)
-  const workIds = (session.workRefs || []).map(w=>w.id)
-  let body = { content: displayText, project_ids: projectIds, work_ids: workIds.length ? workIds : undefined, collaboration_drafts: collaborationDrafts, attachments: attachments.length ? attachments : undefined }
-  if (goalMode) {
-    if (session.goal?.status === 'WAITING' || session.goal?.recovery_allowed) {
-      endpoint = `${APP_BASE}/api/conversations/${convId}/goals/${session.goal.goal_id}/resume`
-      body = { content: displayText, revision: session.goal.revision, participants: goalParticipants }
-    } else {
-      const participants = goalParticipants
-      const signature = JSON.stringify([displayText, participants, projectIds])
-      if (session.pendingGoalRequest && session.pendingGoalRequest.signature !== signature) {
-        session.streamError = '上次目标是否接收尚未确认，请重试原请求，或刷新页面读取已保存的目标。'
-        return
-      }
-      session.pendingGoalRequest ||= { signature, key: globalThis.crypto?.randomUUID?.() || `goal-${Date.now()}-${Math.random().toString(36).slice(2)}` }
-      endpoint = `${APP_BASE}/api/conversations/${convId}/goals/stream`
-      body = { content: displayText, project_ids:projectIds, idempotency_key: session.pendingGoalRequest.key, participants }
-    }
-  }
-  if (isRecovery) {
-    endpoint = `${APP_BASE}/api/conversations/${convId}/goals/${session.goal.goal_id}/reconcile`
-    body = {}
-  }
-  if (isDecision) {
-    endpoint = `${APP_BASE}/api/conversations/${convId}/question/${decision.question_id}/${decision.recover ? 'recover' : 'answer'}`
-    body = decision.recover ? {} : { selected_indices: decision.selected_indices, text: decision.text }
-    session.goalMode = Boolean(session.goal?.goal_id)
-    robotEvent('task:resolved', { id: convId })
-  }
-  const attempt = {id: ++sendSequence, text: displayText, drafts: JSON.parse(JSON.stringify(drafts))}
-  robotEvent('task:submitted', { id: convId, title: conversations.value.find(c => c.id === convId)?.title || displayText.slice(0, 24) })
-  if (!decision?.recover && !isRecovery) session.messages.push({ _attemptId: attempt.id, role: 'user', content: displayText, metadata_json: {project_ids:projectIds, project_refs:[...session.projectRefs], work_ids:workIds, collaboration_drafts: collaborationDrafts}, attachments: attachments.length > 0 ? attachments : undefined })
-  if (!isRecovery && !decision?.recover) {
-    session.lastUserMessage = displayText
-    session.lastDrafts = JSON.parse(JSON.stringify(drafts))
-    session.lastProjectRefs = [...session.projectRefs]
-    session.projectRefs = []
-    session.lastWorkRefs = [...(session.workRefs || [])]
-    session.workRefs = []
-    session.input = ''
-    session.collaborationDrafts = []
-  }
-  session.sending = true
-  session.streamContent = ''
-  session.streamError = ''
-  session.statusSteps = []
-  session.runtimeUsage = {}
-  session.liveDebug = []
-  session.liveDebugPrompt = displayText
-  scrollToBottom(true)
-  const controller = new AbortController()
-  controllers.set(convId, controller)
-  let completed = false
-  let rejected = false
-
-  try {
-    const response = await fetch(endpoint, {
-      method: 'POST',
-      signal: controller.signal,
-      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'Cortexa', 'X-Workspace-Id': currentWorkspace() },
-      body: JSON.stringify(body)
-    })
-    if (!response.ok) {
-      rejected = true
-      let detail
-      try { detail = (await response.json()).detail } catch {}
-      if (response.status === 404) markConversationUnavailable(convId, session)
-      throw new Error(sendErrorMessage(response.status, detail))
-    }
-
-    if (goalMode && !response.headers.get('content-type')?.includes('text/event-stream')) {
-      session.goal = await response.json()
-      session.pendingGoalRequest = null
-      session.messages = (await conversationApi.messages(convId)).data
-      await refreshGoal(convId, session)
-      completed = true
-      return
-    }
-
-    // Keep sending=true during status phase; switch to streaming on 'start' event
-    session.streaming = true
-
+// Shared SSE consumer: used by sendMessage and attachLiveStream (page-refresh resume).
+const readStreamFrames = async (convId, session, response, ctx) => {
     const reader = response.body.getReader()
     const decoder = new TextDecoder()
     let buffer = ''
 
-    while (true) {
-      const { done, value } = await reader.read()
-      if (done) break
-      buffer += decoder.decode(value, { stream: true })
-      const lines = buffer.split('\n')
-      buffer = lines.pop() || ''
+  while (true) {
+    const { done, value } = await reader.read()
+    if (done) break
+    buffer += decoder.decode(value, { stream: true })
+    const lines = buffer.split('\n')
+    buffer = lines.pop() || ''
 
-      for (const line of lines) {
-        if (!line.startsWith('data: ')) continue
-        try {
-          const event = JSON.parse(line.slice(6))
+    for (const line of lines) {
+      if (!line.startsWith('data: ')) continue
+      try {
+        applyStreamEvent(convId, session, JSON.parse(line.slice(6)), ctx)
+      } catch (e) { /* skip */ }
+    }
+  }
+}
+
+// Per-event state transitions shared by send and attach; ctx carries the send-scoped values.
+const applyStreamEvent = (convId, session, event, ctx) => {
+  const { goalMode, attempt, displayText, projectIds } = ctx
           if (event.type === 'user_question') {
             session.pendingQuestion = event.question
             robotEvent('task:waiting', { id: convId })
             scrollToBottom()
           } else if (event.type === 'runtime_progress') {
-            if (event.heartbeat) continue
+            if (event.heartbeat) return
             const name = event.agent_name || (event.runtime_role === 'CHILD' ? '协作 Agent' : '主 Agent')
             if (event.status === 'running') robotEvent('task:tool', { id: convId, tool: event.message || event.action_id, agent: name })
             const existing = event.action_id && event.status === 'running' && session.statusSteps.findLast(item => item.tool === event.action_id && !item._done)
@@ -1521,7 +1330,7 @@ const sendMessage = async (decision = null) => {
               if (conversation) conversation.title = event.conversation_title
               scheduleTitleRefresh(convId)
             }
-            const optimistic = session.messages.find(m => m._attemptId === attempt.id)
+            const optimistic = attempt ? session.messages.find(m => m._attemptId === attempt.id) : null
             if (optimistic) optimistic.id = event.id
             if (goalMode) {
               session.goal = { goal_id: event.goal_id }
@@ -1590,7 +1399,7 @@ const sendMessage = async (decision = null) => {
             session.streamContent = event.content || ''
             scrollToBottom()
           } else if (event.type === 'done') {
-            completed = true
+            ctx.markCompleted()
             session.sending = goalMode
             session.streaming = goalMode
             robotEvent('task:done', { id: convId, question: Boolean(event.user_question) })
@@ -1634,9 +1443,266 @@ const sendMessage = async (decision = null) => {
             session.streamError = event.error
             robotEvent('task:error', { id: convId, message: event.error })
           }
-        } catch (e) { /* skip */ }
-      }
+}
+
+// Page-refresh resume: the server keeps generating after the old connection
+// dropped, so reopening the conversation replays buffered frames and follows
+// the reply live. No-op (404) when nothing is running.
+const attachLiveStream = async (convId, session) => {
+  if (!convId || session.isDraft || session.sending || session.streaming || controllers.has(convId)) return
+  const controller = new AbortController()
+  let completed = false
+  try {
+    const response = await fetch(`${APP_BASE}/api/conversations/${convId}/messages/stream/attach`, {
+      signal: controller.signal,
+      headers: { 'X-Requested-With': 'Cortexa', 'X-Workspace-Id': currentWorkspace() },
+    })
+    if (!response.ok || !response.headers.get('content-type')?.includes('text/event-stream')) return
+    controllers.set(convId, controller)
+    session.streaming = true
+    session.streamContent = ''
+    session.statusSteps = []
+    session.streamError = ''
+    robotEvent('task:working', { id: convId })
+    await readStreamFrames(convId, session, response, {
+      goalMode: Boolean(session.goalMode),
+      attempt: null,
+      displayText: '',
+      projectIds: [],
+      markCompleted: () => { completed = true },
+    })
+  } catch (e) { /* connection dropped mid-attach; the refetch below settles state */ }
+  finally {
+    if (controllers.get(convId) === controller) controllers.delete(convId)
+    if (session.streaming || completed) {
+      session.streaming = false
+      session.sending = false
+      session.streamContent = ''
+      // The producer persisted the final (or stopped-partial) reply; refetch is
+      // authoritative and avoids rebuilding message metadata client-side.
+      try { session.messages = (await conversationApi.messages(convId)).data } catch { /* keep current */ }
+      if (session.goal?.goal_id) { try { await refreshGoal(convId, session) } catch { /* keep */ } }
+      scrollToBottom()
     }
+  }
+}
+
+const sendMessage = async (decision = null) => {
+  const isRecovery = Boolean(decision?.goal_recover)
+  const isDecision = Boolean(decision?.question_id)
+  let convId = activeTabId.value
+  if (!convId) return
+  const session = getOrCreateSession(convId)
+  if (session.pendingQuestion && !isDecision && !isRecovery) { session.streamError = '请先回答 Agent 的问题。'; return }
+  const text = isRecovery ? '核实原会话结果并继续' : decision?.recover ? (session.pendingQuestion.answer || '核实原会话结果') : isDecision ? [...decision.selected_indices.map(i => session.pendingQuestion.options[i]), decision.text].filter(Boolean).join('\n') : session.input.trim()
+  if (session.unavailable) { session.streamError = sendErrorMessage(404); return }
+  if ((!text && pendingFiles.value.length === 0) || session.sending || session.streaming || session.modeSaving) return
+
+  if (session.isDraft) {
+    if (creatingChat.value || !agents.value.some(agent => agent.id === session.agentId)) return
+    creatingChat.value = true
+    session.sending = true
+    session.streamError = ''
+    const draftId = convId
+    try {
+      const { data } = await conversationApi.create({ agent_id: session.agentId })
+      convId = data.id
+      session.isDraft = false
+      sessions.value[convId] = session
+      delete sessions.value[draftId]
+      conversations.value.unshift(data)
+      openTabs.value.push(convId)
+      if (activeTabId.value === draftId) activeTabId.value = convId
+      showNewChat.value = false
+      newChatAgentId.value = ''
+      const draftMode = session.collaborationMode
+      await loadGoalSession(convId, session)
+      if (session.draftModeDirty && session.goalEnabled) {
+        const { data: options } = await goalApi.saveCollaborationMode(convId, draftMode)
+        session.collaborationMode = options.collaboration_mode
+        session.allowedCollaborationModes = options.allowed_collaboration_modes
+        session.draftModeDirty = false
+      }
+    } catch (error) {
+      session.streamError = (session.isDraft ? '新建对话失败，请重试：' : '对话已创建，发送前设置失败，请检查协作方式：') + (error.response?.data?.detail || error.message)
+      return
+    } finally {
+      creatingChat.value = false
+      session.sending = false
+    }
+  }
+
+  // Upload before routing: the route decision needs the real attachment
+  // references, and only the server can tell whether they yield any text.
+  const submittedFiles = [...pendingFiles.value]
+  let attachments = []
+  if (!isDecision && !isRecovery && pendingFiles.value.length > 0) {
+    session.sending = true
+    attachments = (await uploadPendingFiles(convId)).filter(a => a)
+    pendingFiles.value = []
+    session.sending = false
+  }
+
+  let goalMode = (isDecision || isRecovery) && Boolean(session.goal?.goal_id)
+  if (!isDecision && !isRecovery && session.goalEnabled && text) {
+    session.sending = true
+    try {
+      const { data } = await goalApi.route(convId, {
+        content: text,
+        participant_ids: (session.collaborationDrafts || []).map(d => d.agent_id),
+        has_attachments: attachments.length > 0,
+        attachments,
+      })
+      goalMode = Boolean(data.use_goal)
+    } catch (error) {
+      session.streamError = '消息发送前检查失败，请重试：' + (error.response?.data?.detail || error.message)
+      session.sending = false
+      if (!pendingFiles.value.length) pendingFiles.value = submittedFiles
+      return
+    }
+    session.sending = false
+  }
+  const newTopic = /^(?:另一个|另外|新问题|新任务|重新开始)/.test(text)
+  const continuing = !isDecision && session.goalEnabled && session.goal?.status === 'WAITING' && !newTopic
+  if (continuing) goalMode = true
+  session.goalMode = goalMode
+  if (session.goal?.status === 'WAITING' && newTopic) {
+    session.goal = null
+    session.goalCandidates = []
+  }
+  if (!isDecision && goalMode && session.goal?.reason === 'collaboration_approval_required') { session.draftError = '请先选择本次允许协作的 Agent。'; return }
+  if (goalMode && !isRecovery && ['COMPLETE', 'BLOCKED', 'FAILED'].includes(session.goal?.status)) {
+    session.goal = null
+    session.goalCandidates = []
+    session.pendingGoalRequest = null
+  }
+  if (goalMode && session.goal?.status === 'RUNNING' && !session.goal.recovery_allowed) {
+    await refreshGoal(convId, session)
+    if (session.goal?.status === 'RUNNING' && !session.goal.recovery_allowed) {
+      session.streamError = '上一项任务仍在进行，请稍后再试。'
+      return
+    }
+  }
+  const drafts = isRecovery ? [] : session.collaborationDrafts || []
+  const mentioned = [...text.matchAll(/@([^\s@]+)/g)].map(m => m[1])
+  if (currentConvAgent.value?.agent_type !== 'proxy' && mentioned.some(name => !drafts.some(d => d.name === name))) {
+    session.draftError = '请从 @ 候选列表选择协作 Agent，确认每个 Agent 都有任务卡。'; return
+  }
+  if (drafts.length > (goalMode ? 5 : 3)) { session.draftError = `每轮最多邀请 ${goalMode ? 5 : 3} 个 Agent`; return }
+  if (!goalMode && drafts.some((d, i) => d.depends_on.some(id => !drafts.slice(0,i).some(prior => prior.agent_id === id)))) {
+    session.draftError = '请修正已移除的协作依赖。'; return
+  }
+  const emptyDraft = !goalMode && drafts.find(d => !d.task.trim())
+  if (emptyDraft) {
+    session.draftError = `请在 ${emptyDraft.name} 的卡片中填写任务，主输入框内容只用于当前 Agent。`
+    await collaborationComposerRef.value?.focusTask(emptyDraft.agent_id)
+    return
+  }
+  let goalParticipants = []
+  if (goalMode) {
+    try {
+      goalParticipants = drafts.map(d => {
+        const participant = { agent_id: d.agent_id, ...(d.task?.trim() ? { task: d.task.trim() } : {}) }
+        if (d.proxyInputsRaw?.trim()) {
+          const params = JSON.parse(d.proxyInputsRaw)
+          if (!params || typeof params !== 'object' || Array.isArray(params)) throw new Error(`${d.name} 的显式参数必须是 JSON 对象`)
+          participant.inputs = params
+        }
+        return participant
+      })
+    } catch (error) { session.draftError = '代理参数无效：' + error.message; return }
+  }
+  const collaborationDrafts = goalMode ? undefined : draftPayload(drafts, text)
+  session.draftError = ''
+
+  const displayText = text || (attachments.length > 0 ? '请查看我上传的附件' : '')
+  if (!displayText && attachments.length === 0) return
+
+  let endpoint = `${APP_BASE}/api/conversations/${convId}/messages/stream`
+  const projectIds = (session.projectRefs || []).map(p=>p.id)
+  const workIds = (session.workRefs || []).map(w=>w.id)
+  let body = { content: displayText, project_ids: projectIds, work_ids: workIds.length ? workIds : undefined, collaboration_drafts: collaborationDrafts, attachments: attachments.length ? attachments : undefined }
+  if (goalMode) {
+    if (session.goal?.status === 'WAITING' || session.goal?.recovery_allowed) {
+      endpoint = `${APP_BASE}/api/conversations/${convId}/goals/${session.goal.goal_id}/resume`
+      body = { content: displayText, revision: session.goal.revision, participants: goalParticipants, attachments: attachments.length ? attachments : undefined }
+    } else {
+      const participants = goalParticipants
+      const signature = JSON.stringify([displayText, participants, projectIds, attachments.map(a => a.url)])
+      if (session.pendingGoalRequest && session.pendingGoalRequest.signature !== signature) {
+        session.streamError = '上次目标是否接收尚未确认，请重试原请求，或刷新页面读取已保存的目标。'
+        return
+      }
+      session.pendingGoalRequest ||= { signature, key: globalThis.crypto?.randomUUID?.() || `goal-${Date.now()}-${Math.random().toString(36).slice(2)}` }
+      endpoint = `${APP_BASE}/api/conversations/${convId}/goals/stream`
+      body = { content: displayText, project_ids:projectIds, idempotency_key: session.pendingGoalRequest.key, participants, attachments: attachments.length ? attachments : undefined }
+    }
+  }
+  if (isRecovery) {
+    endpoint = `${APP_BASE}/api/conversations/${convId}/goals/${session.goal.goal_id}/reconcile`
+    body = {}
+  }
+  if (isDecision) {
+    endpoint = `${APP_BASE}/api/conversations/${convId}/question/${decision.question_id}/${decision.recover ? 'recover' : 'answer'}`
+    body = decision.recover ? {} : { selected_indices: decision.selected_indices, text: decision.text }
+    session.goalMode = Boolean(session.goal?.goal_id)
+    robotEvent('task:resolved', { id: convId })
+  }
+  const attempt = {id: ++sendSequence, text: displayText, drafts: JSON.parse(JSON.stringify(drafts))}
+  robotEvent('task:submitted', { id: convId, title: conversations.value.find(c => c.id === convId)?.title || displayText.slice(0, 24) })
+  if (!decision?.recover && !isRecovery) session.messages.push({ _attemptId: attempt.id, role: 'user', content: displayText, metadata_json: {project_ids:projectIds, project_refs:[...session.projectRefs], work_ids:workIds, collaboration_drafts: collaborationDrafts}, attachments: attachments.length > 0 ? attachments : undefined })
+  if (!isRecovery && !decision?.recover) {
+    session.lastUserMessage = displayText
+    session.lastDrafts = JSON.parse(JSON.stringify(drafts))
+    session.lastProjectRefs = [...session.projectRefs]
+    session.projectRefs = []
+    session.lastWorkRefs = [...(session.workRefs || [])]
+    session.workRefs = []
+    session.input = ''
+    session.collaborationDrafts = []
+  }
+  session.sending = true
+  session.streamContent = ''
+  session.streamError = ''
+  session.statusSteps = []
+  session.runtimeUsage = {}
+  session.liveDebug = []
+  session.liveDebugPrompt = displayText
+  scrollToBottom(true)
+  const controller = new AbortController()
+  controllers.set(convId, controller)
+  let completed = false
+  let rejected = false
+
+  try {
+    const response = await fetch(endpoint, {
+      method: 'POST',
+      signal: controller.signal,
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'Cortexa', 'X-Workspace-Id': currentWorkspace() },
+      body: JSON.stringify(body)
+    })
+    if (!response.ok) {
+      rejected = true
+      let detail
+      try { detail = (await response.json()).detail } catch {}
+      if (response.status === 404) markConversationUnavailable(convId, session)
+      throw new Error(sendErrorMessage(response.status, detail))
+    }
+
+    if (goalMode && !response.headers.get('content-type')?.includes('text/event-stream')) {
+      session.goal = await response.json()
+      session.pendingGoalRequest = null
+      session.messages = (await conversationApi.messages(convId)).data
+      await refreshGoal(convId, session)
+      completed = true
+      return
+    }
+
+    // Keep sending=true during status phase; switch to streaming on 'start' event
+    session.streaming = true
+
+    const streamCtx = { goalMode, attempt, displayText, projectIds, markCompleted: () => { completed = true } }
+    await readStreamFrames(convId, session, response, streamCtx)
   } catch (e) {
     if (e.name !== 'AbortError') session.streamError = rejected ? e.message : '发送失败: ' + e.message
   } finally {
@@ -1793,6 +1859,48 @@ const regenerateMessage = async (msgIdx) => {
 }
 
 const copiedIdx = ref(null)
+const copyFailedIdx = ref(null)
+// Async Clipboard API only exists in secure contexts; fall back to execCommand
+// when it is missing or rejects, and trust execCommand's boolean result so a
+// blocked clipboard never shows a fake success.
+async function writeClipboard(text) {
+  if (navigator.clipboard && window.isSecureContext) {
+    try {
+      await navigator.clipboard.writeText(text)
+      return true
+    } catch (e) {
+      console.warn('Clipboard API rejected, falling back to execCommand:', e)
+    }
+  }
+  try {
+    const ta = document.createElement('textarea')
+    ta.value = text
+    ta.setAttribute('readonly', '')
+    ta.style.cssText = 'position:fixed;top:0;left:-9999px;opacity:0;'
+    const active = document.activeElement
+    document.body.appendChild(ta)
+    ta.select()
+    ta.setSelectionRange(0, text.length)
+    const copied = document.execCommand('copy')
+    document.body.removeChild(ta)
+    active?.focus?.()
+    return copied
+  } catch (e) {
+    console.warn('execCommand copy failed:', e)
+    return false
+  }
+}
+const copyMessage = async (content, idx) => {
+  if (!content) return
+  const ok = await writeClipboard(content)
+  if (ok) {
+    copiedIdx.value = idx
+    setTimeout(() => { copiedIdx.value = null }, 1500)
+  } else {
+    copyFailedIdx.value = idx
+    setTimeout(() => { copyFailedIdx.value = null }, 1500)
+  }
+}
 
 // Conversation artifacts (产出物)
 const artifactsOpen = ref(false)
@@ -1825,28 +1933,6 @@ function exportMessage(msg) {
   link.download = `${currentConvTitle.value.slice(0, 50) || '回复'}.md`
   link.click()
   URL.revokeObjectURL(url)
-}
-const copyMessage = async (content, idx) => {
-  if (!content) return
-  try {
-    if (navigator.clipboard && window.isSecureContext) {
-      await navigator.clipboard.writeText(content)
-    } else {
-      const ta = document.createElement('textarea')
-      ta.value = content
-      ta.style.position = 'fixed'
-      ta.style.left = '-9999px'
-      document.body.appendChild(ta)
-      ta.focus()
-      ta.select()
-      document.execCommand('copy')
-      document.body.removeChild(ta)
-    }
-    copiedIdx.value = idx
-    setTimeout(() => { copiedIdx.value = null }, 1500)
-  } catch (e) {
-    console.error('Copy failed:', e)
-  }
 }
 
 const handleMessageScroll = () => {
@@ -2446,6 +2532,7 @@ onBeforeUnmount(() => {
 }
 .action-btn:hover { background: var(--surface2); color: var(--text2); }
 .copy-ok { color: var(--success); }
+.copy-fail { color: var(--danger); }
 
 /* ===== Thinking Indicator ===== */
 .thinking-indicator {

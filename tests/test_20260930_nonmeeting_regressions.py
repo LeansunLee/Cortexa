@@ -19,9 +19,7 @@ from cortexa.db.models import DataCapability, DataSource
 from cortexa.data import adapter
 from cortexa.memory.service import explicit_memory_candidate
 from cortexa.db.models import Agent
-from cortexa.security.access import current_actor
 from cortexa.web.app import serve_vue
-from cortexa.workflow.engine import ordered_nodes, run_task
 
 
 def test_explicit_memory_fallback_preserves_provenance_and_rejects_secrets():
@@ -44,7 +42,7 @@ def test_task_words_inside_email_do_not_trigger_routing():
 
 def test_unknown_api_get_never_serves_spa():
     with pytest.raises(HTTPException) as error:
-        asyncio.run(serve_vue(None, 'api/workflows/unknown'))
+        asyncio.run(serve_vue(None, 'api/unknown/unknown'))
     assert error.value.status_code == 404
 
 
@@ -151,76 +149,3 @@ def test_postgres_test_connection_distinguishes_unverifiable_from_failed(
     assert result['success'] is expected
     assert result['password_verified'] is verified
     assert not engines
-
-
-def make_node(name):
-    return SimpleNamespace(id=uuid.uuid4(), name=name, type='agent', agent_id=uuid.uuid4())
-
-
-def test_workflow_requires_connected_acyclic_steps():
-    first, second = make_node('研究'), make_node('撰写')
-    edge = SimpleNamespace(source_node_id=first.id, target_node_id=second.id)
-    assert ordered_nodes([second, first], [edge]) == [first, second]
-    with pytest.raises(ValueError):
-        ordered_nodes([first, second], [])
-    reverse = SimpleNamespace(source_node_id=second.id, target_node_id=first.id)
-    with pytest.raises(ValueError):
-        ordered_nodes([first, second], [edge, reverse])
-
-
-class FakeSession:
-    def __init__(self, task, version):
-        self.task, self.version = task, version
-        self.objects = []
-
-    def add(self, item):
-        self.objects.append(item)
-
-    async def commit(self):
-        for item in self.objects:
-            if getattr(item, 'id', None) is None:
-                item.id = uuid.uuid4()
-            if getattr(item, 'created_at', None) is None:
-                item.created_at = datetime.now(timezone.utc)
-
-    async def refresh(self, _):
-        pass
-
-    async def scalar(self, _):
-        return self.version
-
-    async def rollback(self):
-        pass
-
-    async def get(self, model, ident):
-        if model.__name__ == 'Task':
-            return self.task
-        return next((item for item in self.objects if isinstance(item, model) and item.id == ident), None)
-
-
-@pytest.mark.parametrize('model_error', [False, True])
-def test_task_run_persists_real_result_or_failure(monkeypatch, model_error):
-    from cortexa.workflow import engine
-    agent = SimpleNamespace(id=uuid.uuid4(), name='研究员', model='test')
-    version = SimpleNamespace(id=uuid.uuid4())
-    task = SimpleNamespace(id=uuid.uuid4(), name='调研', description='', input_data={'prompt': '解释 A'}, status='pending', output_data={})
-    session = FakeSession(task, version)
-    monkeypatch.setattr(engine, 'require_agent_use', AsyncMock(return_value=agent))
-    monkeypatch.setattr(engine, '_build_system_prompt', lambda _: '系统提示')
-    monkeypatch.setattr(engine, 'annotate_usage', lambda **_: None)
-    if model_error:
-        model = SimpleNamespace(ainvoke=AsyncMock(side_effect=RuntimeError('model unavailable')))
-    else:
-        model = SimpleNamespace(ainvoke=AsyncMock(return_value=SimpleNamespace(content='实际模型输出')))
-    monkeypatch.setattr(engine, 'create_llm', lambda _: model)
-    token = current_actor.set(SimpleNamespace(user_id=uuid.uuid4()))
-    try:
-        run = asyncio.run(run_task(session, task, [('研究', agent.id)]))
-    finally:
-        current_actor.reset(token)
-    assert run.status == task.status == ('failed' if model_error else 'completed')
-    if model_error:
-        assert run.error_message
-        assert '实际模型输出' not in str(run.output_data)
-    else:
-        assert run.output_data['steps']['研究'] == '实际模型输出'

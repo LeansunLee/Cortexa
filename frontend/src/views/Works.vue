@@ -1,7 +1,7 @@
 <template>
   <div class="work-page" :aria-busy="loading">
     <PageHeader>
-      <template #default><button v-if="route.params.id" @click="router.push('/works')">返回工作</button><button v-else class="primary btn btn-primary" @click="editing = {}">＋ 新建工作</button></template>
+      <template #default><button v-if="route.params.id" @click="router.push('/works')">返回工作</button><template v-else><button class="btn btn-ghost" @click="batchOpen = true">批量派发</button><button class="primary btn btn-primary" @click="editing = {}">＋ 新建工作</button></template></template>
     </PageHeader>
     <p v-if="error" class="work-error" role="alert">{{ error }} <button @click="load">重新加载</button></p>
     <p v-if="notice" class="notice" role="status">{{ notice }}</p>
@@ -54,11 +54,12 @@
           <section class="work-panel"><h3>执行与验收记录</h3><ol class="timeline"><li v-for="a in auditEvents" :key="a.id"><div><strong>{{ a.actor_name }}</strong> {{ actions[a.action] || a.action }}<time>{{ format(a.created_at) }}</time></div><p v-if="a.data_json.comment || a.data_json.summary" class="preserve">{{ a.data_json.comment || a.data_json.summary }}</p><p v-if="a.data_json.filename" class="hint">{{ a.data_json.filename }}</p><p v-if="a.action === 'memory'" class="preserve">{{ a.data_json.source_deleted ? '来源已删除' : ('记忆治理：' + (a.data_json.outcome || '已提交') + ' · ' + a.data_json.memory_id) }}</p><details v-if="a.action === 'log_edited'"><summary>查看日志修改</summary><p class="preserve">修改前：{{ a.data_json.before }}</p><p class="preserve">修改后：{{ a.data_json.after }}</p></details><div v-if="a.action === 'edited'" class="hint"><p v-for="(change,key) in a.data_json" :key="key">{{ fieldLabels[key] || key }}：{{ change.before }} → {{ change.after }}</p></div></li></ol></section>
         </main>
         <aside><section class="work-panel"><h3>工作信息</h3><dl><template v-if="work.project_id"><dt>所属项目</dt><dd><router-link :to="`/projects/${work.project_id}`">{{ work.project_name }}</router-link></dd></template><dt>负责人</dt><dd>{{ work.assignee_name }}</dd><dt>创建人</dt><dd>{{ work.creator_name }}</dd><dt>验收人</dt><dd>{{ work.reviewer_name }}</dd><dt>计划开始</dt><dd>{{ format(work.planned_start_at) }}</dd><dt>截止时间</dt><dd :class="{overdue:isOverdue(work)}">{{ format(work.due_at) }}</dd><dt>创建时间</dt><dd>{{ format(work.created_at) }}</dd><template v-if="work.completed_at"><dt>完成时间</dt><dd>{{ format(work.completed_at) }}</dd></template></dl></section>
-          <section class="work-panel"><h3>来源 · {{ sourceLabels[work.source_type] }}</h3><p>{{ work.source_label }}</p><blockquote v-if="work.source_excerpt">{{ work.source_excerpt }}</blockquote><router-link v-if="work.can_view_source" :to="{path:'/chat',query:{conversation:work.source_id,message:work.source_message_id}}">查看来源消息 →</router-link><p class="hint" v-else-if="work.source_id">原始对话为私有或已删除，已保留来源摘要。</p></section>
+          <section class="work-panel"><h3>来源 · {{ sourceLabels[work.source_type] || work.source_type }}</h3><p>{{ work.source_label }}</p><blockquote v-if="work.source_excerpt">{{ work.source_excerpt }}</blockquote><router-link v-if="work.can_view_source" :to="{path:'/chat',query:{conversation:work.source_id,message:work.source_message_id}}">查看来源消息 →</router-link><p class="hint" v-else-if="work.source_id && work.source_type === 'conversation'">原始对话为私有或已删除，已保留来源摘要。</p><p class="hint" v-else-if="work.source_type === 'automation'">由自动化规则定时创建并派发。</p></section>
         </aside>
       </div>
     </template>
     <WorkEditor v-if="editing" :work="editing.id ? editing : undefined" @close="editing = null" @saved="saved" />
+    <BatchWorkDialog v-if="batchOpen" :project-id="filters.project_id" @close="batchOpen = false" @saved="batchSaved" />
   </div>
 </template>
 <script setup>
@@ -70,6 +71,7 @@ import WorkCard from '../components/WorkCard.vue'
 import WorkLogs from '../components/WorkLogs.vue'
 import WorkMemories from '../components/WorkMemories.vue'
 import WorkEditor from '../components/WorkEditor.vue'
+import BatchWorkDialog from '../components/BatchWorkDialog.vue'
 import api, { workApi, knowledgeApi, usableAgentApi } from '../api'
 const route = useRoute(), router = useRouter()
 const setPageTabTitle = inject('setPageTabTitle', () => {})
@@ -79,11 +81,11 @@ watch(() => work.value?.title, title => { if (title) setPageTabTitle(title) })
 const projects = ref([])
 onMounted(async()=>{try{projects.value=(await api.get('/projects')).data}catch{error.value='项目筛选加载失败'}})
 const filters = reactive({project_id:route.query.project_id || '',view:route.query.project_id ? 'all' : 'assigned',search:'',status:'',priority:'',assignee_id:''}), offset = ref(0)
-const loading = ref(true), busy = ref(false), error = ref(''), notice = ref(''), editing = ref(null), cancelOpen = ref(false)
+const loading = ref(true), busy = ref(false), error = ref(''), notice = ref(''), editing = ref(null), cancelOpen = ref(false), batchOpen = ref(false)
 const submission = ref(''), file = ref(null), fileInput = ref(null), comment = ref(''), kbTargets = reactive({})
 const tabs = [['assigned','我负责的'],['created','我创建的'],['review','待我验收'],['all','全部']]
 const states = {draft:'草稿',pending:'待处理',todo:'待开始',in_progress:'进行中',review:'待验收',completed:'已完成',rejected:'退回修改',cancelled:'已取消'}
-const sourceLabels = {manual:'人工创建',conversation:'Agent 对话',agent_collaboration:'Agent 协作',workflow:'工作流'}
+const sourceLabels = {manual:'人工创建',conversation:'Agent 对话',agent_collaboration:'Agent 协作',workflow:'工作流',automation:'自动化'}
 const priorityFilterOptions = [
   { value: '', label: '所有优先级' },
   { value: 'P0', label: 'P0' },
@@ -141,6 +143,11 @@ async function download(d){try{const {data}=await workApi.download(work.value.id
 async function saveKnowledge(d){await run(()=>workApi.knowledge(work.value.id,d.id,kbTargets[d.id]),'已加入知识库，文件按现有知识处理流程解析')}
 async function saved() {
   editing.value = null
+  await load()
+}
+async function batchSaved(result) {
+  batchOpen.value = false
+  notice.value = `已派发 ${result.count} 件工作${result.skipped ? `，跳过 ${result.skipped} 个已停用账号` : ''}`
   await load()
 }
 watch(()=>route.query.project_id,id=>{filters.project_id=id || '';if(id)filters.view='all'})

@@ -1,307 +1,253 @@
 import asyncio
+import json
 import uuid
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+from langchain_core.messages import AIMessage
 
 from cortexa.agents.knowledge import retrieve_knowledge
+from cortexa.config.llm_providers import ProviderConfig
 from cortexa.data import doc_storage
-from cortexa.rag.relevance import select_documents, query_variants, models
+from cortexa.rag import evidence
+from cortexa.rag.evidence import EvidenceCandidate
+from cortexa.runtime.adapters import retrieval_adapter
+from cortexa.runtime.capabilities import CapabilityType
 from cortexa.runtime.loop import token_upper_bound
 
 
-def doc(name, text, metadata=None):
+def document(name, text, **metadata):
     return SimpleNamespace(
-        id=uuid.uuid4(), knowledge_base_id=uuid.uuid4(), name=name, content=text, metadata_json=metadata or {}
+        id=uuid.uuid4(), knowledge_base_id=uuid.uuid4(), name=name, content=text, metadata_json=metadata
     )
 
 
-def decisions(documents, query, **kwargs):
-    plan, ranked = select_documents(documents, query, {str(d.id): d.content for d in documents}, **kwargs)
-    return plan, {d.name: r for r, d in ranked}
+def agent():
+    return SimpleNamespace(id=uuid.uuid4(), workspace_id=uuid.uuid4(), knowledge_base_ids=[], status="active")
 
 
-def retrieve(monkeypatch, documents, query, budget=6000):
+@pytest.fixture
+def judge(monkeypatch):
+    from collections import OrderedDict
+
+    monkeypatch.setattr(evidence, "_reviews", OrderedDict())
+    monkeypatch.setattr(evidence, "resolve_model_name", Mock(return_value="evaluator"))
+    monkeypatch.setattr(
+        evidence, "get_provider_config", Mock(return_value=ProviderConfig("openai", "test-evaluator", api_key="test"))
+    )
+    model = SimpleNamespace(ainvoke=AsyncMock())
+    monkeypatch.setattr(evidence, "create_llm", Mock(return_value=model))
+    return model.ainvoke
+
+
+def retrieve(monkeypatch, documents, query, *, budget=6000, indexed=()):
     monkeypatch.setattr(doc_storage, "load_document_content", lambda _: None)
-    agent = SimpleNamespace(id=uuid.uuid4(), workspace_id=uuid.uuid4(), knowledge_base_ids=[])
-    db = SimpleNamespace(execute=AsyncMock(return_value=Mock(scalars=lambda: Mock(all=lambda: documents))))
+    source_agent = agent()
+    db = SimpleNamespace(execute=AsyncMock(side_effect=[
+        Mock(scalars=lambda: Mock(all=lambda: documents)), Mock(all=lambda: indexed),
+    ]))
     sources, stats = [], {}
-    context = asyncio.run(retrieve_knowledge(agent, query, db, sources, stats, context_budget=budget))
+    context = asyncio.run(retrieve_knowledge(source_agent, query, db, sources, stats, context_budget=budget))
     return context, sources, stats
 
 
-def test_exact_model_same_series_other_model_and_variant_are_distinct():
-    documents = [
-        doc(name + "清库复盘.pdf", "已执行清库活动，2026年实际售出120台")
-        for name in ["金吉拉250", "金吉拉250CVT", "金吉拉2500", "金吉拉350", "黑旗600"]
-    ]
-    plan, result = decisions(documents, "金吉拉250清库案例")
-    assert plan.entities[0]["name"] == "金吉拉250"
-    assert result["金吉拉250清库复盘.pdf"]["evidence_grade"] == "DIRECT"
-    for name in ["金吉拉250CVT", "金吉拉2500", "金吉拉350"]:
-        assert result[name + "清库复盘.pdf"]["entity_relation"] == "SAME_SERIES"
-        assert not result[name + "清库复盘.pdf"]["eligible"]
-    assert result["黑旗600清库复盘.pdf"]["evidence_grade"] == "IRRELEVANT"
-    assert models("金吉拉250-标准版清库")[0]["name"] == "金吉拉250标准版"
-    assert models("金吉拉250 Pro Ultra EC")[0]["name"] == "金吉拉250proultraec"
-
-
-def test_metadata_id_alias_and_intent_hit_without_query_keywords(monkeypatch):
-    metadata = {
-        "retrieval": {
-            "entities": [{"id": "M-250", "name": "金吉拉250", "aliases": ["J250"], "family": "金吉拉"}],
-            "intents": ["clearance"],
-            "document_type": "case",
-            "case_status": "completed",
-        }
+def verdict(candidate, grade, claims=(), *, conflict=False):
+    return {
+        "candidate_id": candidate["candidate_id"], "grade": grade, "conflict": conflict,
+        "supported_claims": [{"requirement": number, "quote": quote} for number, quote in claims],
+        "reason": "判定覆盖范围",
     }
-    target = doc("区域执行记录.pdf", "2026-09 执行数量120台，期末结存12台。", metadata)
-    context, sources, stats = retrieve(monkeypatch, [target], "J250库存去化案例")
-    assert sources[0]["evidence_grade"] == "DIRECT" and "执行数量120台" in context
-    assert stats["retrieval_trace"]["query_analysis"]["entities"][0]["id"] == "M-250"
-    _, result = decisions([target], "model_id:M-250 清库案例")
-    assert result[target.name]["entity_relation"] == "EXACT"
 
 
-def test_alias_ambiguity_and_conflicting_metadata_do_not_invent_entity_scope():
-    a = doc("执行记录A", "清库活动已完成120台", {"entities": [{"id": "A", "name": "金吉拉250", "aliases": ["小金"]}]})
-    b = doc("执行记录B", "清库活动已完成100台", {"entities": [{"id": "B", "name": "金吉拉350", "aliases": ["小金"]}]})
-    plan, result = decisions([a, b], "小金清库案例")
-    assert plan.ambiguous_entity and "ambiguous_alias:小金" in plan.uncertainties
-    assert all(not item["eligible"] for item in result.values())
-    conflicting = doc("金吉拉350清库复盘", "已执行清库活动120台", {"entities": [{"id": "A", "name": "金吉拉250"}]})
-    _, result = decisions([conflicting], "金吉拉250清库案例")
-    assert result[conflicting.name]["entity_reason"] == "metadata_title_entity_conflict"
-    assert result[conflicting.name]["evidence_grade"] != "DIRECT"
+def reply(requirements, make_verdict, *, missing=()):
+    async def respond(messages):
+        request = json.loads(messages[1].content)
+        values = {
+            "requirements": requirements, "missing": list(missing),
+            "verdicts": [make_verdict(c) for c in request["candidates"]],
+        }
+        return AIMessage(content=[{"type": "text", "text": json.dumps(values, ensure_ascii=False)}])
+
+    return respond
 
 
-def test_expansion_is_business_synonyms_only_and_keeps_exact_entity():
-    query = "金吉拉250CVT库存去化案例"
-    variants = query_variants(query)
-    assert len(variants) > 1
-    assert all([m["name"] for m in models(v)] == ["金吉拉250cvt"] for v in variants)
-    assert all(v.startswith(query) for v in variants)
-    from cortexa.rag.multi_query import generate_query_variants
-
-    fake_llm = Mock()
-    assert generate_query_variants(query, llm=fake_llm) == variants
-    fake_llm.invoke.assert_not_called()
-    _, result = decisions([doc("金吉拉250CVT清库复盘", "2026年已执行清库，售出120台")], query)
-    assert next(iter(result.values()))["evidence_grade"] == "DIRECT"
-
-
-def test_no_direct_case_does_not_promote_pricing_template_or_other_model(monkeypatch):
-    documents = [
-        doc("金吉拉250价格审批", "金吉拉250提货价19000元"),
-        doc("金吉拉350清库复盘", "清库活动已完成120台"),
-        doc("金吉拉250清库案例模板", "拟按清库活动案例填写2026数据"),
-    ]
-    context, sources, stats = retrieve(monkeypatch, documents, "金吉拉250清库活动案例")
-    assert "Evidence Insufficient" in context and stats["direct_count"] == 0
-    assert all(s["evidence_grade"] == "RELATED" for s in sources)
-    assert "金吉拉350清库复盘" not in context
-    assert "不能作为目标实体的事实或真实案例" in context
-
-
-@pytest.mark.parametrize(
-    "algorithm,scores", [("lexical", [2, 999]), ("bm25", [0.001, 30]), ("cosine", [0.18, 0.99]), ("rrf", [0.0001, 0.5])]
-)
-def test_raw_score_scales_do_not_override_evidence_gate(algorithm, scores):
-    target = doc("金吉拉250清库复盘", "已执行清库活动120台")
-    unrelated = doc("公司介绍", "金吉拉250活动推广产品清库库存资料")
-    scorer = lambda name, text, context: scores[0] if name == target.name else scores[1]
-    _, result = decisions([unrelated, target], "金吉拉250清库案例", score_fn=scorer, algorithm=algorithm)
-    assert result[target.name]["eligible"]
-    assert not result[unrelated.name]["eligible"]
-    assert result[target.name]["algorithm"] == algorithm
-
-
-def test_top_k_is_ceiling_and_weak_keyword_hits_do_not_fill_it(monkeypatch):
-    documents = [doc("金吉拉250清库复盘", "2026年已执行清库活动，售出120台")]
-    documents += [doc(f"公司介绍{i}", "金吉拉250库存产品活动政策") for i in range(20)]
-    context, sources, stats = retrieve(monkeypatch, documents, "金吉拉250清库案例")
-    assert len(sources) == 1 and stats["candidate_count"] == 21
-    assert stats["selected_count"] == 1 and stats["direct_count"] == 1
-    assert "公司介绍" not in context
-    assert any("profile_not_requested" in c["filter_reasons"] for c in stats["retrieval_trace"]["ranking"])
-
-
-def test_direct_evidence_wins_context_budget_and_optional_background_is_labelled(monkeypatch):
-    target = doc("金吉拉250清库复盘", "2026年已执行清库活动，售出120台。")
-    background = doc("金吉拉250产品手册", "参数配置车款说明。" * 800)
-    query = "金吉拉250清库案例，参考产品参数背景"
-    context, sources, stats = retrieve(monkeypatch, [background, target], query, budget=1100)
-    assert token_upper_bound(context) <= 1100
-    assert sources[0]["document_id"] == str(target.id) and sources[0]["evidence_grade"] == "DIRECT"
-    assert stats["retrieval_trace"]["injected_context"] == context
-    assert any("context_budget" in item["filter_reasons"] for item in stats["retrieval_trace"]["ranking"])
-    tiny, sources, stats = retrieve(monkeypatch, [target], query, budget=128)
-    assert token_upper_bound(tiny) <= 128
-    assert not sources and stats["evidence_status"] == "EVIDENCE_INSUFFICIENT"
-
-
-def test_multiple_entities_missing_evidence_is_explicit(monkeypatch):
-    target = doc("金吉拉250清库复盘", "已执行清库活动，售出120台")
-    context, sources, stats = retrieve(monkeypatch, [target], "金吉拉250与黑旗600清库案例对比")
-    assert sources[0]["evidence_grade"] == "DIRECT"
-    assert stats["missing_entities"] == ["黑旗600"] and "Evidence Insufficient" in context
-
-
-def test_business_id_mismatch_overrides_identical_display_name():
-    documents = [
-        doc("同名清库复盘", "清库活动已完成120台", {"entities": [{"id": ident, "name": "金吉拉250"}]})
-        for ident in ["A", "B"]
-    ]
-    _, result = select_documents(documents, "model_id:A 清库案例", {str(d.id): d.content for d in documents})
-    assert [r["eligible"] for r, d in result if d.metadata_json["entities"][0]["id"] == "B"] == [False]
-
-
-def test_processing_metadata_hit_is_reported_even_without_title_keyword(monkeypatch):
-    pending = doc(
-        "区域执行记录.pdf",
-        "",
-        {"extraction_status": "processing", "entities": [{"id": "M-250", "name": "金吉拉250", "aliases": ["J250"]}]},
+@pytest.mark.parametrize("query, name, primary, reference, background, irrelevant", [
+    ("鹭影 7 CVT 的变速方式是什么", "鹭影 7 CVT 手册", "鹭影 7 CVT 使用无级变速。",
+     "鹭影 7 手动版使用齿轮变速。", "鹭影 7 CVT 的变速发展历程。", "鹭影 7 CVT 的上市日期。"),
+    ("青禾保障的等待期几天", "青禾保障条款", "青禾保障的等待期为 30 天。",
+     "青禾保障的旧版等待期不同。", "青禾保障为何设置等待期。", "青禾保障的电子版封面。"),
+    ("远程办公的审批人是谁", "远程办公规定", "远程办公须由直属主管审批。",
+     "远程办公审批流程正在拟定。", "远程办公审批流程的演进。", "远程办公设备摆放建议。"),
+])
+def test_same_judge_handles_multiple_domains(monkeypatch, judge, query, name, primary, reference, background, irrelevant):
+    names = [name, name + "对照", name + "背景", name + "其他"]
+    grades = dict(zip(names, ("DIRECT", "RELATED", "BACKGROUND", "IRRELEVANT")))
+    judge.side_effect = reply([query], lambda c: verdict(
+        c, grades[c["name"]], [(1, primary)] if c["name"] == name else [],
+    ))
+    context, sources, stats = retrieve(
+        monkeypatch, [document(n, t) for n, t in zip(names, (primary, reference, background, irrelevant))], query,
     )
-    context, sources, stats = retrieve(monkeypatch, [pending], "J250清库案例")
-    assert "系统正在进行文字识别" in context and not sources
+    assert judge.await_count == 1
+    assert [source["evidence_grade"] for source in sources] == ["DIRECT", "RELATED", "BACKGROUND"]
+    assert sources[0]["supported_claims"] == [{"requirement": query, "quote": primary}]
+    assert stats["evidence_status"] == "DIRECT_AVAILABLE"
+    assert irrelevant not in context and primary in context
+
+
+@pytest.mark.parametrize("bad_response", ["wrong_id", "duplicate_id", "unquoted", "wrong_requirement", "missing_quote", "malformed"])
+def test_invalid_judgment_leaves_only_unverified_sources(monkeypatch, judge, bad_response):
+    text = "实验室开放时间为周五 14:00。"
+
+    async def respond(messages):
+        candidates = json.loads(messages[1].content)["candidates"]
+        passed = verdict(candidates[0], "DIRECT", [(1, text)])
+        other = verdict(candidates[1], "IRRELEVANT")
+        if bad_response == "wrong_id":
+            passed["candidate_id"] = "unauthorized"
+        elif bad_response == "duplicate_id":
+            other["candidate_id"] = passed["candidate_id"]
+        elif bad_response == "unquoted":
+            passed["supported_claims"][0]["quote"] = "周六 14:00"
+        elif bad_response == "wrong_requirement":
+            passed["supported_claims"][0]["requirement"] = 2
+        elif bad_response == "missing_quote":
+            passed["supported_claims"].clear()
+        elif bad_response == "malformed":
+            return AIMessage(content="无法解析的回复")
+        return AIMessage(content=json.dumps({"requirements": ["开放时间"], "missing": [], "verdicts": [passed, other]}))
+
+    judge.side_effect = respond
+    # Both snippets are real candidates. Keep ordering stable for this test.
+    docs = [document("开放时间.txt", text), document("实验室开放规定.txt", text + " 请提前登记。")]
+    context, sources, stats = retrieve(monkeypatch, docs, "实验室开放时间")
+    assert {source["evidence_grade"] for source in sources} == {"UNVERIFIED"}
+    assert stats["evidence_status"] == "EVIDENCE_UNVERIFIED"
+    assert stats["retrieval_trace"]["judge"]["judge_error"] == "invalid_response"
+    assert "证据等级未判定" in context
+    adapter = retrieval_adapter(agent(), CapabilityType.KNOWLEDGE)
+    assert adapter.observe(context, "action", evidence=sources, metadata=stats).status == "PARTIAL"
+
+
+def test_timeout_and_missing_provider_are_visible_and_uncached(monkeypatch, judge):
+    docs = [document("展馆公告.txt", "展馆每天 10:00 开放。")]
+    judge.side_effect = TimeoutError
+    for _ in range(2):
+        _, sources, stats = retrieve(monkeypatch, docs, "展馆开放时间")
+        assert sources[0]["evidence_grade"] == "UNVERIFIED"
+        assert stats["retrieval_trace"]["judge"]["judge_error"] == "timeout"
+    assert judge.await_count == 2 and not evidence._reviews
+    evidence.get_provider_config.side_effect = ValueError("model unavailable")
+    _, _, stats = retrieve(monkeypatch, docs, "展馆开放时间")
+    assert stats["retrieval_trace"]["judge"]["judge_error"] == "model_unavailable"
+    assert judge.await_count == 2
+
+
+def test_timeout_keeps_unverified_candidates_instead_of_claiming_absence(monkeypatch, judge):
+    docs = [
+        document("产品手册", "甲车型的卖点是低座高。"),
+        document("在产车型", "甲车型在产。"),
+        document("其他资料", "甲车型售后政策说明。"),
+        document("补充说明", "甲车型交付周期说明。"),
+    ]
+    judge.side_effect = TimeoutError
+    context, sources, stats = retrieve(monkeypatch, docs, "甲车型卖点")
+    assert {source["document_id"] for source in sources} == {str(doc.id) for doc in docs}
+    assert {source["evidence_grade"] for source in sources} == {"UNVERIFIED"}
+    assert stats["evidence_status"] == "EVIDENCE_UNVERIFIED"
+    assert "不能据此断言知识库没有该资料" in context
+
+
+def test_large_candidate_set_is_judged_in_parallel_batches(monkeypatch, judge):
+    candidates = [
+        EvidenceCandidate(f"p{index}", f"d{index}", f"文档{index}", "full_text", f"卖点是第 {index} 项配置。")
+        for index in range(1, 9)
+    ]
+
+    async def respond(messages):
+        request = json.loads(messages[1].content)
+        verdicts = [verdict(candidate, "DIRECT", [(1, candidate["text"])]) for candidate in request["candidates"]]
+        return AIMessage(content=json.dumps({
+            "requirements": ["卖点"], "missing": [], "verdicts": verdicts,
+        }, ensure_ascii=False))
+
+    judge.side_effect = respond
+    trace = {}
+    review = asyncio.run(evidence.judge_evidence(agent(), "卖点", candidates, trace=trace))
+    assert review is not None and len(review.verdicts) == 8
+    assert review.requirements == ["卖点"]
+    assert len(trace["batches"]) == 2 and trace["judge_status"] == "verified"
+    assert judge.await_count == 2
+
+
+def test_success_cache_depends_on_authorized_content_scope_and_model(monkeypatch, judge):
+    one_agent = agent()
+    candidates = [evidence.EvidenceCandidate("p1", "doc-id", "规定", "full_text", "审批人是直属主管。")]
+    judge.side_effect = reply(["审批人"], lambda c: verdict(c, "DIRECT", [(1, c["text"])]))
+
+    async def check():
+        first = await evidence.judge_evidence(one_agent, "审批人是谁", candidates, trace={})
+        first.verdicts.clear()
+        trace = {}
+        second = await evidence.judge_evidence(one_agent, "审批人是谁", candidates, trace=trace)
+        assert second.verdicts and trace["cached"] is True
+        assert judge.await_count == 1
+        await evidence.judge_evidence(agent(), "审批人是谁", candidates, trace={})
+        changed = [evidence.EvidenceCandidate("p1", "doc-id", "规定", "full_text", "审批人是部门负责人。")]
+        await evidence.judge_evidence(one_agent, "审批人是谁", changed, trace={})
+        evidence.get_provider_config.return_value = ProviderConfig("openai", "evaluator-v2", api_key="test")
+        await evidence.judge_evidence(one_agent, "审批人是谁", candidates, trace={})
+
+    asyncio.run(check())
+    assert judge.await_count == 4
+    assert evidence.resolve_model_name.call_args.args == (one_agent, "rag_evidence")
+    assert evidence.create_llm.call_args.kwargs == {"max_retries": 0}
+
+
+@pytest.mark.parametrize("explicit_missing", [[], [2]])
+def test_uncovered_requirement_stays_missing_even_with_direct_evidence(monkeypatch, judge, explicit_missing):
+    quote = "新员工培训由导师负责。"
+    judge.side_effect = reply(["负责人", "周期"], lambda c: verdict(c, "DIRECT", [(1, quote)]), missing=explicit_missing)
+    context, sources, stats = retrieve(monkeypatch, [document("培训制度", quote)], "新员工培训负责人和周期")
+    assert sources[0]["evidence_grade"] == "DIRECT"
+    assert stats["evidence_status"] == "EVIDENCE_INSUFFICIENT"
+    assert stats["missing_requirements"] == ["周期"] and "未覆盖事项：周期" in context
+
+
+def test_conflicted_requirement_cannot_be_completed_from_either_source(monkeypatch, judge):
+    judge.side_effect = reply(["期限"], lambda c: verdict(c, "DIRECT", [(1, c["text"])], conflict="旧" in c["name"]))
+    _, sources, stats = retrieve(monkeypatch, [document("新通知", "领取期限为 5 天。"),
+                                             document("旧通知", "领取期限为 10 天。")], "领取期限")
+    assert {source["evidence_grade"] for source in sources} == {"RELATED"}
+    assert any(source["conflict"] for source in sources)
+    assert stats["missing_requirements"] == ["期限"]
+
+
+def test_summary_only_and_duplicate_index_cannot_become_original_evidence(monkeypatch, judge):
+    summary = document("青禾保障", "青禾保障的等待期为 30 天。", summary_source="llm", index_status="ready")
+    judge.side_effect = reply(["等待期"], lambda c: verdict(c, "DIRECT", [(1, c["text"])]))
+    context, sources, stats = retrieve(monkeypatch, [summary], "青禾保障等待期", indexed=[
+        (summary.id, summary.knowledge_base_id, summary.content),
+    ])
+    assert sources[0]["evidence_grade"] == "RELATED" and sources[0]["summary_only"]
+    assert "[仅摘要]" in context and stats["summary_only_count"] == 1
     assert stats["evidence_status"] == "EVIDENCE_INSUFFICIENT"
 
 
-def test_bm25_metadata_only_hit_survives_zero_raw_score():
-    from cortexa.rag.bm25_search import bm25_retrieve
-
-    metadata = {
-        "retrieval": {
-            "entities": [{"id": "M-250", "name": "金吉拉250"}],
-            "intents": ["clearance"],
-            "document_type": "case",
-            "case_status": "completed",
-        }
-    }
-    row = SimpleNamespace(
-        chunk_id=uuid.uuid4(),
-        document_id=uuid.uuid4(),
-        document_name="执行记录",
-        summary="132",
-        content="132",
-        document_metadata=metadata,
-    )
-    db = SimpleNamespace(execute=AsyncMock(return_value=Mock(fetchall=lambda: [row])))
-    results = asyncio.run(bm25_retrieve(db, [str(uuid.uuid4())], "model_id:M-250 清库案例", min_score=999))
-    assert len(results) == 1 and results[0].score == 0
-    assert results[0].metadata["evidence_grade"] == "DIRECT"
+def test_context_budget_checks_actual_injected_passages(monkeypatch, judge):
+    short = document("简短规定", "寿命要求为三年。")
+    long = document("环境规定", "温度要求为 42 度。" + "环境条件。" * 100)
+    judge.side_effect = reply(["寿命", "温度"], lambda c: verdict(c, "DIRECT", [
+        (1, "寿命要求为三年。") if c["name"] == short.name else (2, "温度要求为 42 度。"),
+    ]))
+    context, sources, stats = retrieve(monkeypatch, [short, long], "寿命要求和温度要求", budget=540)
+    assert len(sources) == 1 and sources[0]["document_id"] == str(short.id)
+    assert stats["evidence_status"] == "EVIDENCE_INSUFFICIENT" and stats["missing_requirements"] == ["温度"]
+    assert stats["truncated"] and token_upper_bound(context) <= 540
 
 
-@pytest.mark.parametrize("algorithm", ["bm25", "hyde", "multi_query", "ensemble", "parent_child"])
-def test_every_rag_strategy_is_gated_against_original_entity(algorithm):
-    from cortexa.rag.retriever import RetrievalResult, _gate_results
-
-    target = doc("金吉拉250清库复盘", "已执行清库活动120台")
-    wrong = doc("金吉拉250CVT清库复盘", "已执行清库活动200台")
-    values = [
-        RetrievalResult(uuid.uuid4(), d.id, d.name, d.content, score) for d, score in [(wrong, 0.99), (target, 0.01)]
-    ]
-    db = SimpleNamespace(scalars=AsyncMock(return_value=Mock(all=lambda: [target, wrong])))
-    results = asyncio.run(_gate_results(db, [str(target.knowledge_base_id)], "金吉拉250清库案例", values, algorithm))
-    assert [r.document_id for r in results] == [target.id]
-    assert results[0].metadata["relevance"]["algorithm"] == algorithm
-
-
-def test_background_manual_requires_explicit_need_and_has_limited_purpose(monkeypatch):
-    manual = doc("金吉拉250产品手册", "发动机配置及车辆参数。")
-    query = "金吉拉250清库案例，参考产品参数背景"
-    context, sources, stats = retrieve(monkeypatch, [manual], query)
-    assert sources[0]["evidence_grade"] == "BACKGROUND"
-    assert "仅提供背景信息，不支持目标事实" in context and "Evidence Insufficient" in context
-
-
-def test_body_and_budget_excerpt_cannot_borrow_other_variant_case(monkeypatch):
-    wrong_body = doc("金吉拉250清库复盘", "金吉拉250CVT已执行清库活动，售出200台")
-    _, result = decisions([wrong_body], "金吉拉250清库案例")
-    assert result[wrong_body.name]["evidence_grade"] != "DIRECT"
-    text = "金吉拉250CVT已执行清库活动，售出200台。" * 350 + "\n金吉拉250已执行清库活动，售出120台。"
-    mixed = doc("金吉拉250与250CVT清库复盘", text)
-    context, sources, stats = retrieve(monkeypatch, [mixed], "金吉拉250清库案例", budget=1300)
-    # A wrong-variant-only passage cannot become a direct source merely because
-    # the file title names the requested model.
-    assert not sources or "金吉拉250已执行" in sources[0]["description"]
-    assert token_upper_bound(context) <= 1300
-
-
-def test_unknown_model_retains_uncertainty_instead_of_using_generic_policy():
-    document = doc("公司促销政策申请", "促销政策允许提供消费者补贴。")
-    plan, result = decisions([document], "R3促销政策")
-    assert plan.entities[0]["name"] == "r3" and plan.uncertainties
-    assert result[document.name]["evidence_grade"] != "DIRECT"
-
-
-def test_unknown_ascii_variant_is_not_prefix_equal_to_base_model():
-    variant = doc("金吉拉250ABS清库复盘", "已执行清库活动，售出120台")
-    plan, result = decisions([variant], "金吉拉250清库案例")
-    assert models(variant.name)[0]["name"] == "金吉拉250abs"
-    assert not result[variant.name]["eligible"]
-
-
-def test_numeric_alias_cannot_bind_a_different_brand_entity():
-    unrelated = doc(
-        "其他车型清库复盘",
-        "清库活动已完成120台",
-        {"entities": [{"id": "OTHER", "name": "另一款250", "aliases": ["250"]}]},
-    )
-    plan, result = decisions([unrelated], "金吉拉250清库案例")
-    assert plan.entities[0]["name"] == "金吉拉250" and not plan.entities[0]["id"]
-    assert not result[unrelated.name]["eligible"]
-
-
-def test_chinese_unknown_variant_and_unknown_named_subject_are_not_general_facts():
-    variant = doc("金吉拉250旅行版清库复盘", "已执行清库活动120台")
-    _, result = decisions([variant], "金吉拉250清库案例")
-    assert models(variant.name)[0]["name"] == "金吉拉250旅行版"
-    assert not result[variant.name]["eligible"]
-    generic = doc("清库活动复盘", "已执行清库活动120台")
-    plan, result = decisions([generic], "小山妖清库案例")
-    assert plan.entities[0]["source"] == "unresolved_phrase"
-    assert result[generic.name]["evidence_grade"] != "DIRECT"
-
-
-def test_business_id_namespace_prevents_cross_domain_id_collision():
-    metadata = lambda kind: {
-        "retrieval": {
-            "entities": [{"id": "1", "type": kind, "name": "金吉拉250"}],
-            "intents": ["clearance"],
-            "document_type": "case",
-            "case_status": "completed",
-        }
-    }
-    model = doc("模型记录", "120台", metadata("model"))
-    customer = doc("客户记录", "400台", metadata("customer"))
-    plan, result = decisions([model, customer], "model_id:1 清库案例")
-    assert result[model.name]["evidence_grade"] == "DIRECT"
-    assert result[customer.name]["evidence_grade"] == "IRRELEVANT"
-    plan, result = decisions([model, customer], "entity_id:1 清库案例")
-    assert plan.ambiguous_entity and all(not r["eligible"] for r in result.values())
-
-
-def test_unknown_intent_does_not_turn_entity_word_hits_into_direct_evidence():
-    plan, result = decisions([doc("黑旗600清库复盘", "已执行清库120台")], "黑旗600")
-    assert "intent_unresolved" in plan.uncertainties
-    assert next(iter(result.values()))["evidence_grade"] != "DIRECT"
-
-
-def test_family_only_query_does_not_recall_other_families_as_same_entity():
-    family = doc("金吉拉系列政策申请", "金吉拉系列政策：不同车款分别审批补贴。")
-    other = doc("黑旗系列政策申请", "销售政策与补贴说明。")
-    child = doc("金吉拉350政策审批", "金吉拉350提货价和补贴政策。")
-    plan, result = decisions([other, child, family], "金吉拉政策")
-    assert plan.entities[0]["source"] == "family_constraint"
-    assert result[family.name]["evidence_grade"] == "DIRECT"
-    assert result[other.name]["evidence_grade"] == "IRRELEVANT"
-    assert result[child.name]["evidence_grade"] == "RELATED"
-
-
-def test_hypothetical_case_is_not_promoted_by_execution_words_and_numbers():
-    hypothetical = doc("金吉拉250清库案例", "以下是假设案例，仅供测算：金吉拉250已执行清库，销量达到120台。")
-    _, result = decisions([hypothetical], "金吉拉250清库案例")
-    assert result[hypothetical.name]["evidence_grade"] != "DIRECT"
-    assert "hypothetical_or_uncompleted_case" in result[hypothetical.name]["filter_reasons"]
+def test_empty_candidates_do_not_call_model(monkeypatch, judge):
+    _, sources, stats = retrieve(monkeypatch, [], "开放时间")
+    assert not sources and stats["evidence_status"] == "EVIDENCE_INSUFFICIENT"
+    judge.assert_not_awaited()

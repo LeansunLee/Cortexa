@@ -20,10 +20,9 @@ import traceback
 import uuid
 from cortexa.agents.usage import UsageTotals
 from cortexa.agents.prompts import build_system_prompt, reference_message, handoff_message
-from cortexa.agents.knowledge import retrieve_knowledge
-from cortexa.agents.retrieval import plan_retrieval, web_reference, history_text, limited_history
-from cortexa.tools.runtime import bind_tools_for_first_response, called_required_tool, grounding_failure_message, should_require_business_tool
-from cortexa.memory.service import retrieve_memories, format_memories_for_prompt
+from cortexa.agents.retrieval import web_reference, history_text, limited_history
+from cortexa.agents.retrieval_tools import retrieval_tools
+from cortexa.tools.runtime import grounding_failure_message, grounding_nudge_message, should_require_business_tool
 from datetime import datetime, timezone
 from typing import Any, AsyncGenerator
 
@@ -397,7 +396,6 @@ async def _execute_target_agent(
 
     # 构建消息：先注入对话历史，再放用户问题
     messages = [{"role": "system", "content": system_prompt}]
-    plan = plan_retrieval(handoff.question)
 
     # All LLM collaboration entry points use the same fixed context policy.
     if handoff.background_context.get("mode") != "conversation":
@@ -412,10 +410,9 @@ async def _execute_target_agent(
     if handoff.reference_materials:
         messages.append(reference_message("用户附件", handoff.reference_materials))
 
-    # 在独立 session 中获取知识库和数据能力
+    # 在独立 session 中获取数据能力
     business_tools = []
     data_tools = []
-    memory_ids = set()
     try:
             async with async_session_factory() as kb_db:
                 from cortexa.agents.context import organization_reference
@@ -426,30 +423,6 @@ async def _execute_target_agent(
                     if works_text:
                         messages.append(reference_message("本对话已创建工作（只读参考）", works_text))
                         sources.extend(works_refs)
-            from cortexa.db.models import Document, KnowledgeBase, DataCapability, DataSource, AgentDataBinding, DataCredential
-
-            try:
-                knowledge = await asyncio.wait_for(retrieve_knowledge(target_agent, handoff.question, kb_db), timeout=10) if plan.knowledge else ""
-                if knowledge:
-                    messages.append(reference_message("参考知识", knowledge))
-            except Exception as error:
-                print(f"[COLLAB] Knowledge retrieval failed: {error}", flush=True)
-                messages.append(reference_message("知识检索状态", "检索暂时失败，不代表知识库没有相关文档。"))
-            try:
-                memories = await asyncio.wait_for(retrieve_memories(
-                    workspace_id=target_agent.workspace_id, agent_id=target_agent.id,
-                    query=handoff.question, db=kb_db, top_k=5,
-                ), timeout=5) if plan.memory else []
-                if memories:
-                    messages.append(reference_message("相关记忆", format_memories_for_prompt(memories)))
-                    memory_ids = {str(m.id) for m in memories}
-                    messages[0]["content"] += "\n实际依据某条记忆回答时，在结论旁标注 [[memory:记忆UUID]]；未使用的不要标注。"
-                if memory_state is not None:
-                    from cortexa.memory.retrieval import last_trace
-                    memory_state['trace'] = last_trace.get()
-                await kb_db.commit()
-            except Exception as error:
-                print(f"[COLLAB] Memory retrieval failed: {error}", flush=True)
 
             from cortexa.api.conversations import _load_agent_capabilities, _build_data_tools, _build_tool_usage_instructions
             capabilities = await _load_agent_capabilities(target_agent.id, kb_db, handoff.question)
@@ -457,7 +430,7 @@ async def _execute_target_agent(
             messages[0]["content"] += _build_tool_usage_instructions(capabilities, business_tools)
             data_tools = [*business_tools, ask_user_tool()]
     except Exception as e:
-        print(f"[COLLAB] KB/capability retrieval for target agent failed: {e}", flush=True)
+        print(f"[COLLAB] Capability retrieval for target agent failed: {e}", flush=True)
 
     from cortexa.projects.runtime import tools as project_tools
     from cortexa.conversation import artifacts as artifacts_store
@@ -474,6 +447,12 @@ async def _execute_target_agent(
     from cortexa.tools.web_search import load_search_tools
     async with async_session_factory() as tool_db:
         data_tools.extend(await load_search_tools(target_agent, tool_db, "\n".join([handoff.task, handoff.question, *handoff.constraints]), sources))
+    data_tools.extend(retrieval_tools(target_agent, sources=sources))
+    messages[0]["content"] += (
+        "\n可使用 knowledge_retrieve 检索该 Agent 已授权的内部资料；"
+        "可使用 memory_retrieve 检索历史记忆，实际依据某条记忆回答时在结论旁标注 "
+        "[[memory:记忆UUID]]，未使用的不要标注。"
+    )
 
     # 添加数据能力说明到 system prompt
     if data_tools:
@@ -510,22 +489,34 @@ async def _execute_target_agent(
     if data_tools:
         model_with_tools = llm.bind_tools(data_tools)
         required_business_tools = business_tools if should_require_business_tool(handoff.question, business_tools) else []
-        first_model = bind_tools_for_first_response(llm, data_tools, required_business_tools)
-        response = await call_model(first_model)
-        if required_business_tools and not called_required_tool(response, required_business_tools):
-            content = grounding_failure_message(data_tools)
-            streamed_content.clear()
-            if on_token is not None:
-                await on_token(content)
-            return content
+        required_business_names = {tool.name for tool in required_business_tools}
+        business_satisfied = not required_business_names
+        grounding_nudged = False
+        response = await call_model(model_with_tools, emit_tokens=not required_business_names)
 
         # 处理 tool calls（最多 5 轮）
         max_iterations = 5
         iteration = 0
-        while hasattr(response, 'tool_calls') and response.tool_calls and iteration < max_iterations:
+        while True:
+            calls = getattr(response, 'tool_calls', None) or []
+            if not calls:
+                # Knowledge/memory may be gathered first; live business data
+                # still needs a real query before the final answer.
+                if required_business_names and not business_satisfied and not grounding_nudged:
+                    grounding_nudged = True
+                    messages.append({"role": "system", "content": grounding_nudge_message(required_business_tools)})
+                    nudge_tools = [
+                        *required_business_tools,
+                        *[tool for tool in data_tools if tool.name == "ask_user"],
+                    ]
+                    response = await call_model(llm.bind_tools(nudge_tools), emit_tokens=False)
+                    continue
+                break
+            if iteration >= max_iterations:
+                break
             iteration += 1
             tool_messages = []
-            for tc in response.tool_calls:
+            for tc in calls:
                 tool_name = tc["name"]
                 tool_args = tc["args"]
                 print(f"[COLLAB-TOOL] Target agent called: {tool_name} with {tool_args}", flush=True)
@@ -539,27 +530,49 @@ async def _execute_target_agent(
                         break
                 if tool_result is None:
                     tool_result = {"error": f"工具 {tool_name} 未找到"}
+                if tool_name in required_business_names:
+                    business_satisfied = True
                 from langchain_core.messages import ToolMessage
                 tool_messages.append(ToolMessage(
                     content=str(tool_result),
                     tool_call_id=tc["id"],
                 ))
                 pause_after_tool(tool_result, target_agent, messages, response, tool_messages, tc,
-                                 remaining=max_iterations - iteration)
+                                 remaining=max_iterations - iteration, sources=sources)
             messages.append(response)
             messages.extend(tool_messages)
-            response = await call_model(model_with_tools)
+            response = await call_model(
+                model_with_tools, emit_tokens=not required_business_names or business_satisfied
+            )
 
+        if required_business_names and not business_satisfied:
+            content = grounding_failure_message(data_tools)
+            streamed_content.clear()
+            if on_token is not None:
+                await on_token(content)
+            return content
         content = response.content if hasattr(response, "content") else str(response)
     else:
         response = await call_model(llm)
         content = response.content if hasattr(response, "content") else str(response)
 
-    final_content = "".join(streamed_content) if on_token is not None else content
-    if sources is not None and memory_ids:
+    if on_token is not None and not streamed_content and content:
+        # Grounding-first turns withhold tokens until the business query ran.
+        await on_token(content)
+    final_content = "".join(streamed_content) if on_token is not None and streamed_content else content
+    if sources is not None:
         import re
-        cited=set(re.findall(r"\[\[memory:([0-9a-fA-F-]{36})\]\]", final_content)) & memory_ids
-        sources.extend({'type':'memory','memory_id':ident,'agent_id':str(target_agent.id),'used':True} for ident in sorted(cited))
+        memory_ids = {
+            str(item.get("memory_id"))
+            for item in sources
+            if item.get("type") == "memory" and item.get("memory_id")
+        }
+        if memory_ids:
+            cited=set(re.findall(r"\[\[memory:([0-9a-fA-F-]{36})\]\]", final_content)) & memory_ids
+            sources.extend({'type':'memory','memory_id':ident,'agent_id':str(target_agent.id),'used':True} for ident in sorted(cited))
+    if memory_state is not None:
+        from cortexa.memory.retrieval import last_trace
+        memory_state['trace'] = last_trace.get()
     return final_content
 
 

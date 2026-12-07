@@ -1,17 +1,23 @@
-"""BM25 search for Chinese documents - no external dependencies needed."""
+"""Generic lexical ranking and retrieval over indexed knowledge chunks."""
 
 from __future__ import annotations
 
 import math
 import re
+import unicodedata
 import uuid
+from collections import Counter
+from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import List, Dict, Tuple
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
 import jieba
-from sqlalchemy import text
+from sqlalchemy import Row, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from starlette.concurrency import run_in_threadpool
 
+from cortexa.db.models import Document, DocumentChunk, KnowledgeBase
 
 
 @dataclass
@@ -32,227 +38,210 @@ class BM25:
         self.b = b
         self.doc_count = 0
         self.avg_doc_len = 0.0
-        self.doc_lens: List[int] = []
-        self.tf: List[Dict[str, int]] = []
-        self.df: Dict[str, int] = {}
+        self.doc_lens: list[int] = []
+        self.tf: list[Counter[str]] = []
+        self.df: Counter[str] = Counter()
 
-    def fit(self, documents: List[List[str]]):
-        """Build index from tokenized documents."""
+    def fit(self, documents: Sequence[Sequence[str]]) -> None:
+        """Build an index from tokenized documents."""
         self.doc_count = len(documents)
-        total_len = 0
-        self.doc_lens = []
-        self.tf = []
-        self.df = {}
+        self.doc_lens = [len(doc) for doc in documents]
+        self.avg_doc_len = sum(self.doc_lens) / self.doc_count if self.doc_count else 0.0
+        self.tf = [Counter(doc) for doc in documents]
+        self.df = Counter(term for frequencies in self.tf for term in frequencies)
 
-        for doc in documents:
-            doc_len = len(doc)
-            self.doc_lens.append(doc_len)
-            total_len += doc_len
-
-            # Term frequency for this document
-            tf_doc: Dict[str, int] = {}
-            for term in doc:
-                tf_doc[term] = tf_doc.get(term, 0) + 1
-            self.tf.append(tf_doc)
-
-            # Document frequency
-            for term in set(doc):
-                self.df[term] = self.df.get(term, 0) + 1
-
-        self.avg_doc_len = total_len / self.doc_count if self.doc_count > 0 else 0
-
-    def score(self, query: List[str], doc_idx: int) -> float:
+    def score(self, query: Sequence[str], doc_idx: int) -> float:
         """Calculate BM25 score for a query against a document."""
         score = 0.0
         doc_len = self.doc_lens[doc_idx]
-
         for term in query:
-            if term not in self.tf[doc_idx]:
-                continue
-
             tf = self.tf[doc_idx][term]
-            df = self.df.get(term, 0)
-
-            # IDF component
-            idf = math.log((self.doc_count - df + 0.5) / (df + 0.5) + 1)
-
-            # TF component with length normalization
-            tf_norm = (tf * (self.k1 + 1)) / (tf + self.k1 * (1 - self.b + self.b * doc_len / self.avg_doc_len))
-
-            score += idf * tf_norm
-
+            if tf == 0:
+                continue
+            df = self.df[term]
+            idf = math.log(1 + (self.doc_count - df + 0.5) / (df + 0.5))
+            length_norm = 1 - self.b + self.b * doc_len / self.avg_doc_len
+            score += idf * tf * (self.k1 + 1) / (tf + self.k1 * length_norm)
         return score
 
-    def search(self, query: List[str], top_k: int = 10) -> List[Tuple[int, float]]:
-        """Search and return top-k document indices with scores."""
+    def search(self, query: Sequence[str], top_k: int | None = 10) -> list[tuple[int, float]]:
+        """Return positive scores in descending order, with stable ties."""
         scores = []
-        for i in range(self.doc_count):
-            s = self.score(query, i)
-            if s > 0:
-                scores.append((i, s))
-
-        scores.sort(key=lambda x: x[1], reverse=True)
+        for index in range(self.doc_count):
+            score = self.score(query, index)
+            if score > 0:
+                scores.append((index, score))
+        scores.sort(key=lambda pair: pair[1], reverse=True)
         return scores[:top_k]
 
 
-def tokenize(text: str) -> List[str]:
-    """Tokenize text using jieba with stopword removal."""
-    # Basic Chinese stopwords
-    stopwords = {
-        '的', '了', '在', '是', '我', '有', '和', '就', '不', '人', '都', '一', '一个',
-        '上', '也', '很', '到', '说', '要', '去', '你', '会', '着', '没有', '看', '好',
-        '自己', '这', '他', '她', '它', '们', '那', '被', '从', '把', '对', '让', '给',
-        '能', '可以', '这个', '那个', '什么', '怎么', '为什么', '吗', '呢', '啊', '吧',
-        '而', '但', '但是', '如果', '因为', '所以', '虽然', '不过', '然后', '或者',
-        '与', '及', '或', '等', '之', '其', '此', '该', '每', '各', '所有',
-        '将', '已', '正', '再', '还', '比', '更', '最', '太', '非常', '十分',
-        '做', '用', '来', '以', '为', '中', '里', '后', '前', '时', '年', '月', '日',
-        '大', '小', '多', '少', '高', '低', '新', '旧', '好', '坏',
-        '可', '可能', '应该', '需要', '能够', '可以', '进行', '使用', '通过', '根据',
-        '关于', '对于', '由于', '按照', '除了', '以及', '而且', '但是', '然而',
-        '因此', '所以', '于是', '接着', '首先', '其次', '最后', '总之',
-    }
+_HAN_RUN = re.compile(r"([\u3400-\u4dbf\u4e00-\u9fff\U00020000-\U000323af]+)")
+_WORD = re.compile(r"[^\W_]+")
 
-    # Tokenize with jieba
-    words = jieba.cut(text)
 
-    # Filter: keep words with length >= 2, not in stopwords, not pure punctuation/numbers
+def tokenize(text: str) -> list[str]:
+    """Segment Han text and keep other Unicode alphanumeric words and numbers."""
+    normalized = unicodedata.normalize("NFKC", text).casefold()
     tokens = []
-    for w in words:
-        w = w.strip()
-        if len(w) < 2:
-            continue
-        if w.lower() in stopwords:
-            continue
-        # Skip pure punctuation or numbers
-        if re.match(r'^[\d\W]+$', w):
-            continue
-        tokens.append(w.lower())
-
+    for index, part in enumerate(_HAN_RUN.split(normalized)):
+        if index % 2:
+            tokens.extend(jieba.cut(part))
+        else:
+            tokens.extend(_WORD.findall(part))
     return tokens
+
+
+def _build_bm25(documents: Sequence[str]) -> BM25:
+    bm25 = BM25()
+    bm25.fit([tokenize(document) for document in documents])
+    return bm25
+
+
+def bm25_rank(query: str, documents: Sequence[str], top_k: int | None = None) -> list[tuple[int, float]]:
+    """Rank text by BM25, returning original list indices and positive scores."""
+    query_tokens = tokenize(query)
+    if not query_tokens or not documents or (top_k is not None and top_k <= 0):
+        return []
+    return _build_bm25(documents).search(query_tokens, top_k)
+
+
+def index_is_ready(metadata: object) -> bool:
+    """Check document metadata before relying on existing indexed chunks."""
+    if metadata is None:
+        return True
+    if not isinstance(metadata, dict):
+        return False
+    if metadata.get("encoding") == "base64" or metadata.get("summary_scope") == "file_info":
+        return False
+    if metadata.get("extraction_status") not in (None, "ready"):
+        return False
+    index_status = metadata.get("index_status")
+    if index_status is None:
+        # Older indexes have neither a state nor a content revision.
+        return metadata.get("content_revision") is None
+    return index_status == "ready"
+
+
+def chunk_metadata(value: object) -> dict:
+    """Read stored chunk attributes for raw search results."""
+    if not isinstance(value, dict):
+        return {}
+    derived_keys = {
+        "evidence_grade", "entity_relation", "purpose", "relevance",
+        "matched_count", "matched_document_count", "selected_count", "truncated",
+    }
+    return {key: item for key, item in value.items() if key not in derived_keys}
+
+
+def valid_knowledge_base_ids(values: Sequence[str | uuid.UUID]) -> list[uuid.UUID]:
+    ids = []
+    for value in values:
+        try:
+            ids.append(uuid.UUID(str(value)))
+        except ValueError:
+            continue
+    return list(dict.fromkeys(ids))
+
+
+async def load_searchable_chunks(
+    db: AsyncSession,
+    knowledge_base_ids: Sequence[str | uuid.UUID],
+    *,
+    chunk_ids: Sequence[uuid.UUID] | None = None,
+    with_embeddings: bool = False,
+) -> list[Row]:
+    """Read usable chunks from the supplied knowledge bases under ORM scoping."""
+    kb_ids = valid_knowledge_base_ids(knowledge_base_ids)
+    if not kb_ids or (chunk_ids is not None and not chunk_ids):
+        return []
+    today = datetime.now(ZoneInfo("Asia/Shanghai")).date()
+    statement = (
+        select(
+            DocumentChunk.id.label("chunk_id"),
+            DocumentChunk.document_id,
+            Document.name.label("document_name"),
+            DocumentChunk.content,
+            DocumentChunk.metadata_json.label("chunk_metadata"),
+            Document.metadata_json.label("document_metadata"),
+        )
+        .join(Document, Document.id == DocumentChunk.document_id)
+        .join(KnowledgeBase, KnowledgeBase.id == DocumentChunk.knowledge_base_id)
+        .where(
+            DocumentChunk.knowledge_base_id.in_(kb_ids),
+            Document.knowledge_base_id == KnowledgeBase.id,
+            KnowledgeBase.status == "active",
+            Document.status == "active",
+            or_(Document.valid_until.is_(None), Document.valid_until >= today),
+            func.length(DocumentChunk.content) > 0,
+        )
+        .order_by(DocumentChunk.document_id, DocumentChunk.chunk_index, DocumentChunk.id)
+    )
+    if chunk_ids is not None:
+        statement = statement.where(DocumentChunk.id.in_(chunk_ids))
+    if with_embeddings:
+        statement = statement.add_columns(DocumentChunk.embedding)
+    result = await db.execute(statement)
+    return [row for row in result.all() if row.content.strip() and index_is_ready(row.document_metadata)]
 
 
 async def bm25_retrieve(
     db: AsyncSession,
-    knowledge_base_ids: List[str],
+    knowledge_base_ids: Sequence[str | uuid.UUID],
     query_text: str,
     top_k: int = 5,
-    min_score: float = 0.1,
-) -> List[BM25Result]:
-    """Retrieve relevant document chunks using BM25 scoring."""
-    if not knowledge_base_ids or not query_text.strip():
+    min_score: float = 0.0,
+) -> list[BM25Result]:
+    """Retrieve lexical matches from indexed chunk text."""
+    if top_k <= 0 or not query_text.strip():
         return []
 
-    # Convert string IDs to UUIDs
-    kb_uuids = []
-    for kid in knowledge_base_ids:
-        try:
-            kb_uuids.append(uuid.UUID(kid))
-        except (ValueError, AttributeError):
-            continue
+    rows = await load_searchable_chunks(db, knowledge_base_ids)
+    rankings = await run_in_threadpool(rank_chunk_queries, rows, [query_text], top_k, min_score)
+    return rankings[0]
 
-    if not kb_uuids:
-        return []
 
-    # Load all chunks for these knowledge bases
-    kb_placeholders = ", ".join([f"'{kid}'" for kid in kb_uuids])
-    sql = text(f"""
-        SELECT
-            dc.id as chunk_id,
-            dc.document_id,
-            d.name as document_name,
-            d.content as summary,
-            d.metadata_json as document_metadata,
-            dc.content,
-            dc.knowledge_base_id
-        FROM t_document_chunks dc
-        JOIN t_documents d ON d.id = dc.document_id
-        JOIN t_knowledge_bases kb ON kb.id = dc.knowledge_base_id
-        WHERE dc.knowledge_base_id IN ({kb_placeholders})
-          AND kb.status = 'active'
-          AND d.status = 'active'
-          AND (d.valid_until IS NULL OR d.valid_until >= (CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Shanghai')::date)
-          AND dc.content IS NOT NULL
-          AND length(dc.content) > 0
-    """)
-
-    result = await db.execute(sql)
-    rows = result.fetchall()
-
+def rank_chunk_queries(
+    rows: Sequence[Row], queries: Sequence[str], top_k: int | None, min_score: float
+) -> list[list[BM25Result]]:
+    """Rank each query against the same readable chunk corpus."""
     if not rows:
-        return []
+        return [[] for _ in queries]
+    bm25 = _build_bm25([row.content for row in rows])
+    return [
+        _format_ranked_chunks(rows, bm25.search(tokenize(query), top_k=None), top_k, min_score)
+        for query in queries
+    ]
 
-    from types import SimpleNamespace
-    from cortexa.rag.relevance import select_documents
-    documents, full_texts = {}, {}
-    for row in rows:
-        key = str(row.document_id)
-        documents[key] = SimpleNamespace(id=row.document_id, name=row.document_name,
-                                         content=getattr(row, 'summary', '') or '',
-                                         metadata_json=getattr(row, 'document_metadata', {}) or {})
-        full_texts.setdefault(key, []).append(row.content)
-    analysis, ranked = select_documents(list(documents.values()), query_text,
-                            {key: '\n'.join(parts) for key, parts in full_texts.items()}, algorithm='lexical_document_gate')
-    decisions = {str(doc.id): decision for decision, doc in ranked}
-    candidate_ids = {key for key, decision in decisions.items() if decision['eligible']}
-    rows = [row for row in rows if str(row.document_id) in candidate_ids]
-    if not rows:
-        return []
 
-    # Tokenize all chunks
-    doc_tokens = []
-    for row in rows:
-        tokens = tokenize(row.content)
-        doc_tokens.append(tokens)
+def _format_ranked_chunks(
+    rows: Sequence[Row], ranked: list[tuple[int, float]], top_k: int | None, min_score: float
+) -> list[BM25Result]:
+    matches = []
+    seen = set()
+    for index, score in ranked:
+        if score < min_score:
+            break
+        row = rows[index]
+        key = (row.document_id, row.content)
+        if key not in seen:
+            seen.add(key)
+            matches.append((row, score))
 
-    # Tokenize query
-    query_tokens = tokenize(query_text + " " + " ".join(analysis.expansion))
-
-    if not query_tokens:
-        return []
-
-    # Build BM25 index and search
-    bm25 = BM25()
-    bm25.fit(doc_tokens)
-    results = [(i, bm25.score(query_tokens, i)) for i in range(len(rows))]
-    results.sort(key=lambda pair: -pair[1])
-
-    # Filter and format results
-    bm25_results = []
-    seen_contents = set()  # Deduplicate
-
-    for idx, score in results:
-        row = rows[idx]
-        # Admission is decided by the document's entity/intent/type support,
-        # not an uncalibrated shared BM25/cosine score threshold.
-        decision = decisions[str(row.document_id)]
-        if score <= 0 and decision['entity_source'] != 'metadata':
-            continue
-        content = row.content
-
-        # Skip duplicate content
-        content_hash = (row.document_id, content)
-        if content_hash in seen_contents:
-            continue
-        seen_contents.add(content_hash)
-
-        bm25_results.append(BM25Result(
+    selected = matches[:top_k]
+    counts = {
+        "matched_count": len(matches),
+        "matched_document_count": len({row.document_id for row, _score in matches}),
+        "selected_count": len(selected),
+        "truncated": len(selected) < len(matches),
+    }
+    return [
+        BM25Result(
             chunk_id=row.chunk_id,
             document_id=row.document_id,
             document_name=row.document_name,
-            content=content[:2000],  # Limit content length
+            content=row.content[:2000],
             score=score,
-            metadata={"evidence_grade": decision['evidence_grade'], "purpose": decision['purpose'],
-                      "entity_relation": decision['entity_relation'], "relevance": {**decision, "raw_score": score, "algorithm": "bm25",
-                      "candidate_score": decision["raw_score"], "candidate_algorithm": decision["algorithm"]}},
-        ))
-
-    order = {'DIRECT': 0, 'RELATED': 1, 'BACKGROUND': 2}
-    bm25_results.sort(key=lambda item: (order[item.metadata['evidence_grade']],
-                                       -item.metadata['relevance']['rerank_score'], -item.score))
-    selected = bm25_results[:top_k]
-    for item in selected:
-        item.metadata = {**(item.metadata or {}), 'matched_count': len(bm25_results), 'selected_count': len(selected),
-                         'truncated': len(bm25_results) > len(selected),
-                         'matched_document_count': len(candidate_ids)}
-    return selected
+            metadata={**chunk_metadata(row.chunk_metadata), **counts},
+        )
+        for row, score in selected
+    ]

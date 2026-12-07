@@ -3,7 +3,7 @@ import importlib
 import json
 import uuid
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 from cortexa.agents.retrieval import plan_retrieval, select_capabilities, bounded_result, web_reference
 
@@ -21,6 +21,18 @@ def test_followups_and_business_queries_use_different_sources():
     assert plan_retrieval("查询销售政策").knowledge
     assert not plan_retrieval("查询杭州门店").data
     assert plan_retrieval("联网查询并结合内部销售政策").knowledge
+
+
+def test_summary_routes_by_subject():
+    for query in ("总结一下。", "请总结一下上面的内容", "总结一下我们刚才聊的内容"):
+        plan = plan_retrieval(query)
+        assert not plan.knowledge and not plan.memory
+    for query in (
+        "总结一下金吉拉250CVT的主要卖点",
+        "请总结一下其他产品的特点",
+        "总结一下知识库里的产品手册",
+    ):
+        assert plan_retrieval(query).knowledge
 
 
 def test_capabilities_are_not_filtered_by_domain_language_or_top_k():
@@ -180,23 +192,33 @@ def test_web_results_and_failures_are_explicit(monkeypatch):
     assert not sources and "失败" in status and "不能声称" in context["content"]
 
 
-def test_web_request_keeps_knowledge_policy_but_tool_selection_is_model_driven():
+def test_question_wording_no_longer_hides_authorized_knowledge_from_the_model():
     from cortexa.agents.knowledge import retrieve_knowledge
-    assert asyncio.run(retrieve_knowledge(None, "查一下网上的信息", AsyncMock())) == ""
+
+    agent = SimpleNamespace(id=uuid.uuid4(), workspace_id=uuid.uuid4(), knowledge_base_ids=[])
+    db = SimpleNamespace(execute=AsyncMock(return_value=Mock(scalars=lambda: Mock(all=lambda: []))))
+    result = asyncio.run(retrieve_knowledge(agent, "查一下网上的信息", db))
+    assert "Evidence Insufficient" in result
 
 
 def test_business_tool_requirement_detects_data_questions_without_blocking_followups():
     from cortexa.tools.runtime import should_require_business_tool
 
     tool = SimpleNamespace(name="query_configured_records", description="查询数据能力：经销商。按条件查询经销商记录。")
+    shop_tool = SimpleNamespace(name="query_shops", description="查询数据能力：门店。按条件查询门店记录。")
     assert should_require_business_tool("状态为已终止的经销商", [tool])
     assert should_require_business_tool("福建终止合作的经销商", [tool])
-    assert should_require_business_tool("有哪些终止合作的", [tool])
-    assert should_require_business_tool("杭州有几家门店", [tool])
+    assert should_require_business_tool("有哪些终止合作的经销商", [tool])
+    assert should_require_business_tool("杭州有几家门店", [shop_tool])
     assert not should_require_business_tool("谢谢", [tool])
     assert not should_require_business_tool("把上面的结果总结一下", [tool])
     assert not should_require_business_tool("不要查询数据库，解释一下字段含义", [tool])
     assert not should_require_business_tool("状态不错，辛苦了", [tool])
+    # 强业务动词但主题未被任何数据能力覆盖：不强制数据查询，模型自行选择
+    # 检索工具（记忆/知识库），否则守卫会把正确的检索回答替换成失败文案。
+    assert not should_require_business_tool("有哪些终止合作的", [tool])
+    assert not should_require_business_tool("杭州有几家门店", [tool])
+    assert not should_require_business_tool("你记住了哪些事情", [tool])
 
 
 def test_data_tool_schema_defaults_aliases_and_user_overrides(monkeypatch):
@@ -287,3 +309,18 @@ def test_input_schema_validation_preserves_generic_parameter_metadata():
     assert prop["default"] == "A"
     assert prop["x-aliases"] == {"B": ["bee"]}
     assert prop["x-clear-terms"] == ["全部状态"]
+
+
+def test_retrieval_input_allows_omitted_query_only_for_overview():
+    from cortexa.agents.retrieval_tools import RetrievalInput
+
+    # overview 列记忆概览，模型可只传 mode；search 必须带非空 query。
+    assert RetrievalInput(mode="overview").query == ""
+    assert RetrievalInput(query="", mode="overview").mode == "overview"
+    assert RetrievalInput(query="浙江经销商").mode == "search"
+    import pytest
+
+    with pytest.raises(Exception):
+        RetrievalInput()
+    with pytest.raises(Exception):
+        RetrievalInput(query="   ")

@@ -17,8 +17,7 @@ SOURCES = {
     "knowledge": "knowledge",
     "works": "work",
     "work-candidates": "work",
-    "workflows": "workflow",
-    "tasks": "workflow",
+    "automations": "automation",
     "data": "data_assistant",
     "memories": "memory",
 }

@@ -4,8 +4,8 @@ from __future__ import annotations
 from cortexa.usage.context import usage_action, annotate_usage
 from cortexa.agents.prompts import build_system_prompt as _build_system_prompt, reference_message
 from cortexa.agents.knowledge import retrieve_knowledge as _retrieve_knowledge
-from cortexa.agents.context import memory_reference, organization_reference
-from cortexa.agents.retrieval import plan_retrieval, select_capabilities, bounded_result, history_text, limited_history
+from cortexa.agents.context import organization_reference
+from cortexa.agents.retrieval import select_capabilities, bounded_result, history_text, limited_history
 
 import uuid
 import json
@@ -38,17 +38,17 @@ from cortexa.api.schemas import (
 from cortexa.db.models import Agent, Conversation, ConversationMessage, Workspace, AgentDataBinding, DataCapability, DataSource, DataCredential, DataQuery
 from cortexa.db.encryption import decrypt_dict
 from cortexa.data.adapter import execute_query
-from cortexa.memory.service import retrieve_memories, format_memories_for_prompt, extract_memories, store_memory, summarize_conversation
+from cortexa.memory.service import extract_memories, store_memory, summarize_conversation
 from cortexa.collaboration.mention_parser import parse_mentions, fuzzy_match_agent
 from cortexa.collaboration.schemas import AgentHandoff, AgentHandoffResult, DEFAULT_LIMITS
 from cortexa.collaboration.manager import execute_handoff, list_collaboration_agents, stream_handoff
-from cortexa.tools.runtime import MarkupGuard, bind_tools_for_first_response, called_required_tool, grounding_failure_message, promote_text_tool_calls, should_require_business_tool, strip_text_tool_markup
+from cortexa.tools.runtime import MarkupGuard, grounding_failure_message, grounding_nudge_message, promote_text_tool_calls, should_require_business_tool, strip_text_tool_markup
 from cortexa.runtime.shadow import shadow_enabled, goal_shadow_entry, can_read_goal_trace, visible_trace
 from cortexa.runtime.capture import CapabilityCapture, capability_shadow_enabled
-from cortexa.runtime.adapters import tool_adapter, retrieval_adapter, agent_adapter
-from cortexa.runtime.capabilities import CapabilityType
+from cortexa.runtime.adapters import tool_adapter, agent_adapter
 
 from cortexa.conversation.questions import ask_user_tool, pause_after_tool, UserQuestionPause, persist_pause
+from cortexa.conversation.attachments import attachment_status, extract_attachments
 
 router = APIRouter(prefix="/conversations", tags=["conversations"])
 
@@ -68,6 +68,15 @@ def _dedupe_sources(sources):
             seen.add(key)
             unique.append(item)
     return unique
+
+
+from cortexa.runtime.stream_hub import (
+    LIVE_STREAMS as _LIVE_STREAMS,
+    StreamHub as _StreamHub,
+    purge_finished_streams as _purge_finished_streams,
+    run_stream_producer as _run_stream_producer,
+    stream_consumer as _stream_consumer,
+)
 
 
 def _conversation_debug_enabled() -> bool:
@@ -337,15 +346,6 @@ async def create_message(
                 if referenced_works_context:
                     references.append(reference_message("本轮引用工作（用户指定）", referenced_works_context))
                     sources.extend(referenced_works_refs)
-                memory = await memory_reference(agent, payload.content, db)
-                if memory:
-                    references.append(memory)
-
-                # Retrieve knowledge base content
-                knowledge_context = await _retrieve_knowledge(agent, payload.content, db, sources=sources)
-                if knowledge_context:
-                    references.append(reference_message("参考知识", knowledge_context))
-
                 # Get conversation history
                 history_result = await db.execute(
                     select(ConversationMessage)
@@ -380,6 +380,8 @@ async def create_message(
                 data_tools = [*business_tools, ask_user_tool(), *project_tools(agent.id, payload.project_ids, sources),
                               *artifacts_store.save_document_tool(conv_id, conv.workspace_id, conv.owner_user_id, agent.id, artifact_created),
                               *work_runtime.tools(agent.id, sources)]
+                from cortexa.agents.retrieval_tools import retrieval_tools
+                data_tools.extend(retrieval_tools(agent, sources=sources))
                 from cortexa.tools.web_search import load_search_tools
                 data_tools.extend(await load_search_tools(agent, db, payload.content, sources))
                 from cortexa.tools.registry import load_registry_tools
@@ -435,22 +437,44 @@ async def create_message(
                 else:
                     if data_tools:
                         model_with_tools = model.bind_tools(data_tools)
-                        required_business_tools = business_tools if should_require_business_tool(payload.content, business_tools) else []
-                        first_model = bind_tools_for_first_response(model, data_tools, required_business_tools)
-                        response = await first_model.ainvoke(llm_messages)
+                        required_business_tools = (
+                            business_tools if should_require_business_tool(payload.content, business_tools) else []
+                        )
+                        required_business_names = {tool.name for tool in required_business_tools}
+                        business_satisfied = not required_business_names
+                        grounding_nudged = False
+                        response = await model_with_tools.ainvoke(llm_messages)
                         response = promote_text_tool_calls(response, data_tools)
-                        if required_business_tools and not called_required_tool(response, required_business_tools):
-                            reply_content = grounding_failure_message(data_tools)
-                            response = None
                         # Handle tool calls in a loop
                         max_iterations = 5
                         iteration = 0
                         tool_call_cache = {}  # (name, frozen_args) -> result
-                        while response is not None and hasattr(response, 'tool_calls') and response.tool_calls and iteration < max_iterations:
+                        while True:
+                            calls = getattr(response, 'tool_calls', None) or []
+                            if not calls:
+                                # The model may first gather internal knowledge or
+                                # memory; a real business query is still required
+                                # before an answer that depends on live data.
+                                if required_business_names and not business_satisfied and not grounding_nudged:
+                                    grounding_nudged = True
+                                    llm_messages.append({
+                                        "role": "system",
+                                        "content": grounding_nudge_message(required_business_tools),
+                                    })
+                                    nudge_tools = [
+                                        *required_business_tools,
+                                        *[tool for tool in data_tools if tool.name == "ask_user"],
+                                    ]
+                                    response = await model.bind_tools(nudge_tools).ainvoke(llm_messages)
+                                    response = promote_text_tool_calls(response, data_tools)
+                                    continue
+                                break
+                            if iteration >= max_iterations:
+                                break
                             iteration += 1
                             # Execute tool calls
                             tool_messages = []
-                            for tc in response.tool_calls:
+                            for tc in calls:
                                 tool_name = tc["name"]
                                 tool_args = tc["args"]
                                 print(f"[TOOL] LLM called tool: {tool_name} with args: {tool_args}", flush=True)
@@ -469,6 +493,8 @@ async def create_message(
                                             break
                                 if tool_result is None:
                                     tool_result = {"error": f"工具 {tool_name} 未找到"}
+                                if tool_name in required_business_names:
+                                    business_satisfied = True
                                 # Cache result for dedup
                                 tool_call_cache[args_key] = tool_result
                                 from langchain_core.messages import ToolMessage
@@ -477,12 +503,14 @@ async def create_message(
                                     tool_call_id=tc["id"],
                                 ))
                                 pause_after_tool(tool_result, agent, llm_messages, response, tool_messages, tc,
-                                                 remaining=max_iterations - iteration)
+                                                 remaining=max_iterations - iteration, sources=sources)
                             llm_messages.append(response)
                             llm_messages.extend(tool_messages)
                             response = await model_with_tools.ainvoke(llm_messages)
                             response = promote_text_tool_calls(response, data_tools)
-                        if response is not None:
+                        if required_business_names and not business_satisfied:
+                            reply_content = grounding_failure_message(data_tools)
+                        else:
                             reply_content = response.content if hasattr(response, 'content') else str(response)
                     else:
                         response = await model.ainvoke(llm_messages)
@@ -1076,20 +1104,6 @@ async def regenerate_message(
     workspace = await db.get(Workspace, conv.workspace_id) if conv.workspace_id else None
     system_prompt = _build_system_prompt(agent, workspace)
     references = await organization_reference(agent, db)
-    memory = await memory_reference(agent, last_user_content, db)
-    if memory:
-        references.append(memory)
-
-    # Retrieve knowledge context
-    try:
-        knowledge_context = await asyncio.wait_for(
-            _retrieve_knowledge(agent, last_user_content, db),
-            timeout=10
-        )
-        if knowledge_context:
-            references.append(reference_message("参考知识", knowledge_context))
-    except Exception as e:
-        print(f"[RAG] Knowledge retrieval skipped in regenerate: {e}", flush=True)
 
     # Get history
     history_result = await db.execute(
@@ -1126,6 +1140,8 @@ async def regenerate_message(
         tools = [*business_tools, ask_user_tool(),
                  *artifacts_store.save_document_tool(conv_id, conv.workspace_id, conv.owner_user_id, agent.id, artifact_created),
                  *work_runtime.tools(agent.id, sources)]
+        from cortexa.agents.retrieval_tools import retrieval_tools
+        tools.extend(retrieval_tools(agent, sources=sources))
         tools.extend(await load_search_tools(agent, db, last_user_content, sources))
         from cortexa.tools.registry import load_registry_tools
         tools.extend(await load_registry_tools(agent, db, sources=sources))
@@ -1201,7 +1217,15 @@ async def create_message_stream(
     conv_id: uuid.UUID,
     payload: ConversationMessageCreate,
 ) -> StreamingResponse:
-    """Send message and stream response via SSE. Uses its own DB session."""
+    """Send message and stream response via SSE. Uses its own DB session.
+
+    Generation runs in a detached producer task fed through a _StreamHub, so a
+    page refresh mid-stream only drops the consumer; the reply continues and a
+    reopened page re-attaches via GET /messages/stream/attach."""
+    _purge_finished_streams()
+    existing_hub = _LIVE_STREAMS.get(conv_id)
+    if existing_hub and existing_hub.live():
+        raise HTTPException(status_code=409, detail="该对话已有回复正在生成，请先停止或稍候")
 
     from cortexa.conversation.questions import require_no_pending
     await require_no_pending(conv_id)
@@ -1436,301 +1460,23 @@ async def create_message_stream(
                 if referenced_works_context:
                     references.append(reference_message("本轮引用工作（用户指定）", referenced_works_context))
                     sources.extend(referenced_works_refs)
-                # Build recent messages for follow-up detection
-                recent_for_plan = []
-                try:
-                    recent_result = await db.execute(
-                        select(ConversationMessage)
-                        .where(ConversationMessage.conversation_id == conv_id)
-                        .order_by(ConversationMessage.created_at.desc())
-                        .limit(6)
-                    )
-                    recent_msgs = list(recent_result.scalars().all())
-                    recent_for_plan = [{"role": m.role, "content": history_text(m.content)[:500]} for m in reversed(recent_msgs)]
-                except Exception:
-                    pass
-                plan = plan_retrieval(payload.content, recent_for_plan)
-                web_context = None
-                yield await _status("retrieval_plan", message=plan.reason)
-                debug_event = await _debug(
-                    "retrieval",
-                    "制定检索计划",
-                    status="success",
-                    summary=plan.reason,
-                    detail={
-                        "query": payload.content,
-                        "knowledge": plan.knowledge,
-                        "memory": plan.memory,
-                        "business_data": "由模型根据绑定工具、补充提示词和上下文选择",
-                        "web": plan.web,
-                        "has_collaboration": parse_mentions(payload.content).has_mentions,
-                    },
-                )
-                if debug_event:
-                    yield debug_event
-
-                # ── Phase 1: Knowledge retrieval ──
-                if plan.knowledge and not parse_mentions(payload.content).has_mentions:
-                    yield await _status("knowledge_start", message=f"🔍 正在检索知识库...", agent=agent_name)
-                    kb_ids = agent.knowledge_base_ids or []
-                    knowledge_context = ""
-                    knowledge_stats = {}
-                    knowledge_started = time.time()
-                    debug_event = await _debug(
-                        "knowledge",
-                        "开始检索知识库",
-                        status="running",
-                        summary=f"已绑定 {len(kb_ids)} 个知识库",
-                        detail={"query": payload.content, "knowledge_base_ids": kb_ids, "top_k": 5},
-                    )
-                    if debug_event:
-                        yield debug_event
-                    try:
-                        knowledge_context = await asyncio.wait_for(
-                            _retrieve_knowledge(agent, payload.content, db, sources=sources, stats=knowledge_stats),
-                            timeout=10
-                        )
-                        observation_event = _observe(
-                            lambda: retrieval_adapter(agent, CapabilityType.KNOWLEDGE), knowledge_context,
-                            evidence=[item for item in sources if item.get("type") == "knowledge_base"],
-                            metadata=knowledge_stats,
-                        )
-                        if observation_event:
-                            yield observation_event
-                        if knowledge_context:
-                            references.append(reference_message("参考知识", knowledge_context))
-                            yield await _status("knowledge_done", message=f"✅ 知识库检索完成，读取 {len(sources)} 份相关文档（无法读取的文件会在回复中说明）", sources=[s["name"] for s in sources])
-                            debug_event = await _debug(
-                                "knowledge",
-                                "知识库检索完成",
-                                status="success",
-                                summary=f"命中 {len(sources)} 份文档 · {round((time.time() - knowledge_started) * 1000)}ms",
-                                detail={
-                                    "sources": [{
-                                        "name": source.get("name"),
-                                        "knowledge_base_id": source.get("id"),
-                                        "document_id": source.get("document_id"),
-                                        "content": source.get("description", ""),
-                                    } for source in sources if source.get("type") == "knowledge_base"],
-                                    "injected_context": knowledge_context,
-                                    "relevance": knowledge_stats.get("retrieval_trace", {}),
-                                },
-                            )
-                        else:
-                            yield await _status("knowledge_done", message="ℹ️ 知识库中未找到相关内容")
-                            debug_event = await _debug(
-                                "knowledge", "知识库检索完成", status="empty",
-                                summary=f"未命中相关内容 · {round((time.time() - knowledge_started) * 1000)}ms",
-                                detail={"query": payload.content, "knowledge_base_ids": kb_ids},
-                            )
-                        if debug_event:
-                            yield debug_event
-                    except Exception as e:
-                        print(f"[RAG] Knowledge retrieval skipped: {e}", flush=True)
-                        observation_event = _observe(lambda: retrieval_adapter(agent, CapabilityType.KNOWLEDGE), None, error=e)
-                        if observation_event:
-                            yield observation_event
-                        yield await _status("knowledge_done", message="ℹ️ 知识库检索跳过")
-                        debug_event = await _debug(
-                            "knowledge", "知识库检索失败", status="error",
-                            summary=type(e).__name__, detail={"error": str(e)},
-                        )
-                        if debug_event:
-                            yield debug_event
-                elif plan.knowledge:
-                    debug_event = await _debug(
-                        "knowledge", "知识库检索由协作流程接管", status="skipped",
-                        summary="检测到协作任务，主 Agent 不重复检索", detail={"query": payload.content},
-                    )
-                    if debug_event:
-                        yield debug_event
-
-
-                # ── Phase 1d: Memory retrieval ──
-                if plan.memory and not parse_mentions(payload.content).has_mentions:
-                    yield await _status("memory_start", message="🧠 正在检索相关记忆...")
-                    relevant_memories = []
-                    memory_started = time.time()
-                    debug_event = await _debug(
-                        "memory", "开始检索记忆", status="running",
-                        summary="检索当前 Agent 的长期记忆",
-                        detail={"query": payload.content, "workspace_id": str(conv.workspace_id), "agent_id": str(agent.id), "top_k": 5},
-                    )
-                    if debug_event:
-                        yield debug_event
-                    try:
-                        relevant_memories = await asyncio.wait_for(
-                            retrieve_memories(
-                                workspace_id=conv.workspace_id,
-                                agent_id=agent.id,
-                                query=payload.content,
-                                db=db,
-                                top_k=5,
-                            ),
-                            timeout=5
-                        )
-                        observation_event = _observe(lambda: retrieval_adapter(agent, CapabilityType.MEMORY), relevant_memories)
-                        if observation_event:
-                            yield observation_event
-                        if relevant_memories:
-                            memory_text = format_memories_for_prompt(relevant_memories)
-                            references.append(reference_message("相关记忆", memory_text))
-                            yield await _status("memory_done", message=f"✅ 找到 {len(relevant_memories)} 条相关记忆")
-                            debug_event = await _debug(
-                                "memory", "记忆检索完成", status="success",
-                                summary=f"命中 {len(relevant_memories)} 条记忆 · {round((time.time() - memory_started) * 1000)}ms",
-                                detail={"memory_trace": __import__('cortexa.memory.retrieval',fromlist=['last_trace']).last_trace.get()} if can_read_goal_trace() else {"count":len(relevant_memories)},
-                            )
-                        else:
-                            yield await _status("memory_done", message="ℹ️ 暂无相关记忆")
-                            debug_event = await _debug(
-                                "memory", "记忆检索完成", status="empty",
-                                summary=f"未命中相关记忆 · {round((time.time() - memory_started) * 1000)}ms",
-                                detail={"query": payload.content},
-                            )
-                        if debug_event:
-                            yield debug_event
-                    except Exception as e:
-                        print(f"[MEMORY] Retrieval failed: {e}", flush=True)
-                        observation_event = _observe(lambda: retrieval_adapter(agent, CapabilityType.MEMORY), None, error=e)
-                        if observation_event:
-                            yield observation_event
-                        yield await _status("memory_done", message="ℹ️ 记忆检索跳过")
-                        debug_event = await _debug(
-                            "memory", "记忆检索失败", status="error",
-                            summary=type(e).__name__, detail={"error": str(e)},
-                        )
-                        if debug_event:
-                            yield debug_event
-
                 file_context_parts = []
                 # ── Phase 1b: Extract file attachments ──
                 if attachments:
                     yield await _status("attachment_start", message="📎 正在处理附件...")
-                    file_context_parts = []
-                    for att in attachments:
-                        att_url = att.get("url", "")
-                        att_filename = att.get("filename", "file")
-                        att_type = att.get("type", "document")
-                        att_mime = att.get("mime", "")
-                        # Resolve file path from URL
-                        print(f"[ATTACH] Processing: url={att_url}, type={att_type}, mime={att_mime}", flush=True)
-                        if att_url.startswith("/uploads/chat/"):
-                            file_path = Path("/opt/agentdevstu") / att_url.lstrip("/")
-                        else:
-                            file_path = None
-                        print(f"[ATTACH] Resolved path: {file_path}, exists={file_path.exists() if file_path else 'N/A'}", flush=True)
-                        if file_path and file_path.exists():
-                            try:
-                                if att_type == "image":
-                                    # For images, encode as base64 for vision models
-                                    import base64
-                                    img_bytes = file_path.read_bytes()
-                                    b64 = base64.b64encode(img_bytes).decode()
-                                    file_context_parts.append(f"[附件: {att_filename} (图片)]")
-                                    # We'll add image content to LLM messages later
-                                else:
-                                    # For documents, try to extract text
-                                    ext = file_path.suffix.lower()
-                                    if ext in (".txt", ".md", ".csv", ".json"):
-                                        text = file_path.read_text(encoding="utf-8", errors="ignore")[:5000]
-                                        file_context_parts.append(f"[附件: {att_filename}]\n{text}")
-                                    elif ext == ".docx":
-                                        print(f"[ATTACH] Reading docx: {file_path} (exists={file_path.exists()})", flush=True)
-                                        try:
-                                            from docx import Document as DocxDocument
-                                            print(f"[ATTACH] python-docx imported OK", flush=True)
-                                            doc = DocxDocument(str(file_path))
-                                            paragraphs = [p.text for p in doc.paragraphs if p.text.strip()]
-                                            # Also extract table content
-                                            for table in doc.tables:
-                                                for row in table.rows:
-                                                    cells = [cell.text.strip() for cell in row.cells if cell.text.strip()]
-                                                    if cells:
-                                                        paragraphs.append(" | ".join(cells))
-                                            text = "\n".join(paragraphs)[:5000]
-                                            print(f"[ATTACH] docx extracted {len(paragraphs)} paragraphs, {len(text)} chars", flush=True)
-                                            file_context_parts.append(f"[附件: {att_filename}]\n{text}")
-                                        except Exception as docx_err:
-                                            print(f"[ATTACH] docx extraction FAILED: {docx_err}", flush=True)
-                                            import traceback; traceback.print_exc()
-                                            file_context_parts.append(f"[附件: {att_filename} — docx读取失败: {docx_err}]")
-                                    elif ext == ".pdf":
-                                        try:
-                                            import subprocess
-                                            result = subprocess.run(
-                                                ["pdftotext", str(file_path), "-"],
-                                                capture_output=True, text=True, timeout=15
-                                            )
-                                            text = (result.stdout or "")[:5000]
-                                            if text.strip():
-                                                file_context_parts.append(f"[附件: {att_filename}]\n{text}")
-                                            else:
-                                                file_context_parts.append(f"[附件: {att_filename} — PDF无法提取文本内容]")
-                                        except Exception:
-                                            file_context_parts.append(f"[附件: {att_filename} — PDF读取失败]")
-                                    elif ext in (".xlsx", ".xls"):
-                                        try:
-                                            from openpyxl import load_workbook
-                                            wb = load_workbook(str(file_path), read_only=True, data_only=True)
-                                            lines = []
-                                            for ws in wb.worksheets:
-                                                lines.append(f"[工作表: {ws.title}]")
-                                                for row in ws.iter_rows(max_row=200, values_only=True):
-                                                    cells = [str(c) if c is not None else "" for c in row]
-                                                    if any(c.strip() for c in cells):
-                                                        lines.append(" | ".join(cells))
-                                            wb.close()
-                                            text = "\n".join(lines)[:5000]
-                                            file_context_parts.append(f"[附件: {att_filename}]\n{text}")
-                                        except Exception as xlsx_err:
-                                            file_context_parts.append(f"[附件: {att_filename} — Excel读取失败: {xlsx_err}]")
-                                    elif ext == ".pptx":
-                                        try:
-                                            from pptx import Presentation
-                                            prs = Presentation(str(file_path))
-                                            lines = []
-                                            for i, slide in enumerate(prs.slides, 1):
-                                                lines.append(f"[幻灯片 {i}]")
-                                                for shape in slide.shapes:
-                                                    if shape.has_text_frame:
-                                                        for para in shape.text_frame.paragraphs:
-                                                            if para.text.strip():
-                                                                lines.append(para.text.strip())
-                                                    if shape.has_table:
-                                                        for row in shape.table.rows:
-                                                            cells = [cell.text.strip() for cell in row.cells]
-                                                            if any(cells):
-                                                                lines.append(" | ".join(cells))
-                                            text = "\n".join(lines)[:5000]
-                                            file_context_parts.append(f"[附件: {att_filename}]\n{text}")
-                                        except Exception as pptx_err:
-                                            file_context_parts.append(f"[附件: {att_filename} — PPT读取失败: {pptx_err}]")
-                                    elif ext == ".doc":
-                                        try:
-                                            import subprocess
-                                            result = subprocess.run(
-                                                ["antiword", str(file_path)],
-                                                capture_output=True, text=True, timeout=15
-                                            )
-                                            text = (result.stdout or "")[:5000]
-                                            if text.strip():
-                                                file_context_parts.append(f"[附件: {att_filename}]\n{text}")
-                                            else:
-                                                file_context_parts.append(f"[附件: {att_filename} — Word旧格式无法提取文本]")
-                                        except Exception:
-                                            file_context_parts.append(f"[附件: {att_filename} — Word旧格式(.doc)读取失败，请提示用户转为.docx格式]")
-                                    else:
-                                        file_context_parts.append(f"[附件: {att_filename} — 文件类型为 {ext}，暂不支持读取。]")
-                            except Exception as e:
-                                file_context_parts.append(f"[附件: {att_filename} — 读取失败: {e}]")
+                    parts = await extract_attachments(attachments)
+                    file_context_parts = [part["text"] for part in parts if part.get("text")]
                     if file_context_parts:
                         references.append(reference_message("用户附件", "\n\n".join(file_context_parts)))
                     yield await _status("attachment_done", message=f"✅ 已处理 {len(attachments)} 个附件")
                     debug_event = await _debug(
                         "attachment", "附件上下文处理完成", status="success",
                         summary=f"处理 {len(attachments)} 个附件，生成 {len(file_context_parts)} 个上下文片段",
-                        detail={"attachments": attachments, "injected_context": file_context_parts},
+                        detail={
+                            "attachments": attachments,
+                            "injected_context": file_context_parts,
+                            "status": attachment_status(parts),
+                        },
                     )
                     if debug_event:
                         yield debug_event
@@ -2088,6 +1834,8 @@ async def create_message_stream(
                     tool.name: (lambda tool=tool: tool_adapter(tool, str(agent.workspace_id), capability=capability_by_tool.get(tool.name)))
                     for tool in data_tools
                 }
+                from cortexa.agents.retrieval_tools import retrieval_tools
+                data_tools.extend(retrieval_tools(agent, sources=sources))
                 catalog_event = _phase2_event(capability_capture.catalog(
                     list(adapter_factories.values()), payload.content, str(agent.workspace_id),
                 ))
@@ -2209,7 +1957,9 @@ async def create_message_stream(
                     try:
                         model_with_tools = model.bind_tools(data_tools)
                         required_business_tools = business_tools if should_require_business_tool(payload.content, business_tools) else []
-                        first_model = bind_tools_for_first_response(model, data_tools, required_business_tools)
+                        required_business_names = {tool.name for tool in required_business_tools}
+                        business_satisfied = not required_business_names
+                        grounding_nudged = False
                         response = None
                         first_chunks = []
                         if conv.agent_id:
@@ -2217,7 +1967,7 @@ async def create_message_stream(
                             prompt_ref = save_prompt(conv_id, conv.agent_id, agent.name if agent else 'Agent', 'model',
                                                      model_request(llm_messages, data_tools))
                             yield await _status('runtime_start', message='主 Agent · 调用模型', prompts=[prompt_ref])
-                        async for token, completed in _stream_model_response(first_model, llm_messages):
+                        async for token, completed in _stream_model_response(model_with_tools, llm_messages):
                             if token:
                                 first_chunks.append(token)
                             if completed is not None:
@@ -2228,14 +1978,9 @@ async def create_message_stream(
                         # them into the tool loop instead of leaking protocol text.
                         response = promote_text_tool_calls(response, data_tools)
 
-                        if required_business_tools and response is not None and not called_required_tool(response, required_business_tools):
-                            full_reply = grounding_failure_message(data_tools)
-                            token_count += 1
-                            yield f"data: {json.dumps({'type': 'token', 'content': full_reply}, ensure_ascii=False)}\n\n"
-                            response = None
-                        elif getattr(response, "tool_calls", None):
-                            pass  # structured (possibly promoted) tool calls execute below
-                        else:
+                        if not getattr(response, "tool_calls", None) and not (
+                            required_business_names and not business_satisfied
+                        ):
                             emitted = strip_text_tool_markup("".join(first_chunks))
                             if emitted:
                                 full_reply += emitted
@@ -2245,10 +1990,39 @@ async def create_message_stream(
                         max_iterations = 5
                         iteration = 0
                         tool_call_cache = {}  # (name, frozen_args) -> result
-                        while response is not None and hasattr(response, 'tool_calls') and response.tool_calls and iteration < max_iterations:
+                        buffered_tail = ""  # withheld until required business grounding is satisfied
+                        while True:
+                            calls = getattr(response, "tool_calls", None) or []
+                            if not calls:
+                                # Knowledge/memory may be gathered first; a real
+                                # business query is still required before an
+                                # answer that depends on live data.
+                                if required_business_names and not business_satisfied and not grounding_nudged:
+                                    grounding_nudged = True
+                                    buffered_tail = ""
+                                    llm_messages.append({
+                                        "role": "system",
+                                        "content": grounding_nudge_message(required_business_tools),
+                                    })
+                                    nudge_tools = [
+                                        *required_business_tools,
+                                        *[tool for tool in data_tools if tool.name == "ask_user"],
+                                    ]
+                                    response = None
+                                    async for token, completed in _stream_model_response(
+                                        model.bind_tools(nudge_tools), llm_messages
+                                    ):
+                                        if completed is not None:
+                                            usage.add(completed)
+                                            response = completed
+                                    response = promote_text_tool_calls(response, data_tools)
+                                    continue
+                                break
+                            if iteration >= max_iterations:
+                                break
                             iteration += 1
                             tool_messages = []
-                            for tc in response.tool_calls:
+                            for tc in calls:
                                 tool_name = tc["name"]
                                 tool_args = tc["args"]
                                 print(f"[TOOL] LLM called tool: {tool_name} with args: {tool_args}", flush=True)
@@ -2281,14 +2055,17 @@ async def create_message_stream(
                                             try:
                                                 tool_result = await t.ainvoke(tool_args)
                                             except Exception as tool_error:
-                                                observation_event = _observe(adapter_factories[tool_name], None,
-                                                                             action_id=tc["id"], error=tool_error)
-                                                if observation_event:
-                                                    yield observation_event
+                                                if tool_name in adapter_factories:
+                                                    observation_event = _observe(adapter_factories[tool_name], None,
+                                                                                 action_id=tc["id"], error=tool_error)
+                                                    if observation_event:
+                                                        yield observation_event
                                                 raise
                                             break
                                 if tool_result is None:
                                     tool_result = {"error": f"工具 {tool_name} 未找到"}
+                                if tool_name in required_business_names:
+                                    business_satisfied = True
                                 # Cache result for dedup
                                 tool_call_cache[args_key] = tool_result
                                 if tool_name in adapter_factories:
@@ -2347,7 +2124,7 @@ async def create_message_stream(
                                     tool_call_id=tc["id"],
                                 ))
                                 pause_after_tool(tool_result, agent, llm_messages, response, tool_messages, tc,
-                                                 remaining=max_iterations - iteration)
+                                                 remaining=max_iterations - iteration, sources=sources)
 
                             llm_messages.append(response)
                             llm_messages.extend(tool_messages)
@@ -2357,30 +2134,50 @@ async def create_message_stream(
                                 prompt_ref = save_prompt(conv_id, conv.agent_id, agent.name if agent else 'Agent', 'model',
                                                          model_request(llm_messages, data_tools))
                                 yield await _status('runtime_start', message='主 Agent · 调用模型', prompts=[prompt_ref])
+                            live = not required_business_names or business_satisfied
                             guard = MarkupGuard()
                             async for token, completed in _stream_model_response(model_with_tools, llm_messages):
                                 if token:
                                     safe = guard.feed(token)
                                     if safe:
-                                        full_reply += safe
-                                        token_count += 1
-                                        yield f"data: {json.dumps({'type': 'token', 'content': safe})}\n\n"
+                                        if live:
+                                            full_reply += safe
+                                            token_count += 1
+                                            yield f"data: {json.dumps({'type': 'token', 'content': safe})}\n\n"
+                                        else:
+                                            buffered_tail += safe
                                 if completed is not None:
                                     usage.add(completed)
                                     response = completed
                             tail = guard.flush()
                             if tail:
-                                full_reply += tail
-                                token_count += 1
-                                yield f"data: {json.dumps({'type': 'token', 'content': tail})}\n\n"
+                                if live:
+                                    full_reply += tail
+                                    token_count += 1
+                                    yield f"data: {json.dumps({'type': 'token', 'content': tail})}\n\n"
+                                else:
+                                    buffered_tail += tail
                             response = promote_text_tool_calls(response, data_tools)
                             if guard.suppressed and not getattr(response, "tool_calls", None):
                                 leftover = strip_text_tool_markup(getattr(response, "content", "") or "")
                                 if not leftover:
                                     leftover = "工具调用格式异常，本轮未能继续；请重试或换一种问法。"
-                                full_reply += leftover
-                                token_count += 1
-                                yield f"data: {json.dumps({'type': 'token', 'content': leftover}, ensure_ascii=False)}\n\n"
+                                if live:
+                                    full_reply += leftover
+                                    token_count += 1
+                                    yield f"data: {json.dumps({'type': 'token', 'content': leftover}, ensure_ascii=False)}\n\n"
+                                else:
+                                    buffered_tail += leftover
+                        if required_business_names and not business_satisfied:
+                            full_reply = ""
+                            failure = grounding_failure_message(data_tools)
+                            full_reply += failure
+                            token_count += 1
+                            yield f"data: {json.dumps({'type': 'token', 'content': failure}, ensure_ascii=False)}\n\n"
+                        elif buffered_tail:
+                            full_reply += buffered_tail
+                            token_count += 1
+                            yield f"data: {json.dumps({'type': 'token', 'content': buffered_tail}, ensure_ascii=False)}\n\n"
                     except UserQuestionPause:
                         raise
                     except Exception as e:
@@ -2529,11 +2326,46 @@ async def create_message_stream(
                 error = e.detail if isinstance(e, HTTPException) else f"对话处理失败：{type(e).__name__}: {str(e)[:180]}"
                 yield f"data: {json.dumps({'type': 'error', 'error': error}, ensure_ascii=False)}\n\n"
 
+    hub = _StreamHub()
+    _LIVE_STREAMS[conv_id] = hub
+    hub.task = asyncio.create_task(_run_stream_producer(hub, event_generator()), name=f"stream-{conv_id}")
     return StreamingResponse(
-        event_generator(),
+        _stream_consumer(hub),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
+
+
+@router.get("/{conv_id}/messages/stream/attach")
+async def attach_message_stream(conv_id: uuid.UUID) -> StreamingResponse:
+    """Re-attach to an in-flight reply stream after a page refresh.
+
+    Replays every buffered frame, then continues live until the producer
+    finishes. 404 when nothing is (or was recently) running."""
+    _purge_finished_streams()
+    hub = _LIVE_STREAMS.get(conv_id)
+    if hub is None:
+        raise HTTPException(status_code=404, detail="当前没有进行中的流式回复")
+    return StreamingResponse(
+        _stream_consumer(hub),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+@router.post("/{conv_id}/messages/stream/cancel")
+async def cancel_message_stream(conv_id: uuid.UUID) -> dict[str, bool]:
+    """Stop an in-flight reply: cancel the producer, whose CancelledError
+    handler persists the partial reply."""
+    hub = _LIVE_STREAMS.get(conv_id)
+    if hub is None or not hub.live():
+        return {"cancelled": False}
+    hub.task.cancel()
+    try:
+        await asyncio.wait_for(asyncio.shield(hub.task), timeout=8)
+    except (asyncio.TimeoutError, asyncio.CancelledError):
+        pass
+    return {"cancelled": True}
 
 def _build_tool_usage_instructions(cap_list: list[dict], business_tools: list) -> str:
     """Build explicit instructions for tool usage when business tools are available.

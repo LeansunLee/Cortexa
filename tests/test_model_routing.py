@@ -81,7 +81,8 @@ def test_list_model_routing_reports_catalog_and_values(app_store):
     _, _ = app_store
     data = asyncio.run(list_model_routing())
     by_key = {s["key"]: s for s in data["scenarios"]}
-    assert len(by_key) == 12
+    assert len(by_key) == 13
+    assert by_key["rag_evidence"]["default_label"] == "跟随智能体"
     assert by_key["title"]["value"] == "zhipu"
     assert by_key["title"]["default_label"] == "跟随智能体"
     assert by_key["rag_summary"]["default_label"] == "全局默认"

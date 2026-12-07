@@ -1,9 +1,7 @@
 from __future__ import annotations
 
-import json
 import sys
 import re
-import traceback
 import uuid
 import asyncio
 from pathlib import Path
@@ -13,11 +11,10 @@ import yaml
 from fastapi import FastAPI, Request, Depends, HTTPException
 from fastapi.exceptions import RequestValidationError
 from fastapi.exception_handlers import request_validation_exception_handler
-from fastapi.responses import HTMLResponse, StreamingResponse, RedirectResponse
+from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse as _BaseFileResponse
 from starlette.staticfiles import StaticFiles as _BaseStaticFiles
-from starlette.responses import Response
 
 
 class CacheControlStaticFiles(_BaseStaticFiles):
@@ -26,14 +23,11 @@ class CacheControlStaticFiles(_BaseStaticFiles):
         if isinstance(response, _BaseFileResponse):
             response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
         return response
-from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel
 
 from cortexa.config.llm_providers import MODEL_SCENARIOS, SCENARIO_DEFAULT_LABELS
 from cortexa.config.settings import load_env
-from cortexa.workflow.graph import build_graph
 from cortexa.api.router import api_router
-from fastapi.middleware.cors import CORSMiddleware
 
 ROOT = Path(__file__).resolve().parents[3]
 # Build artifacts and raw asset types: a missing file must stay a real 404 so
@@ -76,7 +70,6 @@ app.mount("/static", CacheControlStaticFiles(directory=Path(__file__).parent / "
 UPLOADS_DIR = Path(__file__).resolve().parents[3] / "uploads"
 UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
 app.mount("/uploads", StaticFiles(directory=str(UPLOADS_DIR)), name="uploads")
-templates = Jinja2Templates(directory=Path(__file__).parent / "templates")
 
 load_env()
 
@@ -141,14 +134,23 @@ async def stop_knowledge_recovery() -> None:
             pass
 
 
-# ---------------------------------------------------------------------------
-# Create tables on startup
-# ---------------------------------------------------------------------------
+@app.on_event("startup")
+async def start_automation_scheduler() -> None:
+    """Dispatch scheduled works; idle until rules exist."""
+    from cortexa.automation import scheduler
 
-# ---------------------------------------------------------------------------
-# In-memory session store
-# ---------------------------------------------------------------------------
-sessions: dict[str, dict[str, Any]] = {}
+    if not scheduler.enabled():
+        print("[Automation] Scheduler disabled by AUTOMATION_ENABLED", flush=True)
+        return
+    app.state.automation_scheduler = asyncio.create_task(scheduler.run())
+    print("[Automation] Scheduler started", flush=True)
+
+
+@app.on_event("shutdown")
+async def stop_automation_scheduler() -> None:
+    task = getattr(app.state, "automation_scheduler", None)
+    if task:
+        task.cancel()
 
 
 def _get_config_path() -> Path:
@@ -203,7 +205,7 @@ async def page_index(request: Request) -> HTMLResponse:
     index_path = DIST_DIR / "index.html"
     if index_path.exists():
         return FileResponse(index_path, headers={"Cache-Control": "no-cache, no-store, must-revalidate"})
-    return templates.TemplateResponse(request, "dashboard.html")
+    raise HTTPException(503, "前端构建产物不存在，请先构建 frontend")
 
 
 # ---------------------------------------------------------------------------
@@ -614,144 +616,6 @@ async def test_provider(payload: TestProviderPayload) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# Chat API
-# ---------------------------------------------------------------------------
-class ChatPayload(BaseModel):
-    message: str
-    session_id: str = ""
-    max_iterations: int = 2
-
-
-@app.post("/api/chat")
-async def chat(payload: ChatPayload) -> dict[str, Any]:
-    sid = payload.session_id or str(uuid.uuid4())
-    session = sessions.setdefault(sid, {"messages": [], "state": None})
-
-    session["messages"].append({"role": "user", "content": payload.message})
-
-    try:
-        print(f"[chat] Received message: {payload.message}")
-        graph = build_graph()
-        goal = payload.message
-
-        if session.get("state"):
-            goal = session["state"].get("goal", payload.message)
-
-        print(f"[chat] Invoking graph with goal: {goal[:50]}...")
-        result: dict[str, object] = graph.invoke(
-            {
-                "goal": goal,
-                "iterations": 0,
-                "max_iterations": payload.max_iterations,
-            }
-        )
-
-        draft = str(result.get("draft", ""))
-        notes = str(result.get("notes", ""))
-        session["state"] = result
-
-        if draft:
-            assistant_reply = (
-                f"**研究笔记：**\n\n{notes}\n\n---\n\n**生成草稿：**\n\n{draft}"
-            )
-        else:
-            assistant_reply = f"**研究笔记：**\n\n{notes}"
-
-        session["messages"].append({"role": "assistant", "content": assistant_reply})
-
-        print(f"[chat] Done. draft={len(draft)} chars, notes={len(notes)} chars")
-        return {
-            "session_id": sid,
-            "reply": assistant_reply,
-            "draft": draft,
-            "notes": notes,
-        }
-
-    except Exception as exc:
-        tb = traceback.format_exc()
-        error_msg = f"❌ Agent 执行出错：{exc}"
-        session["messages"].append({"role": "assistant", "content": error_msg})
-        return {
-            "session_id": sid,
-            "reply": error_msg,
-            "draft": "",
-            "notes": "",
-            "error": str(exc),
-            "traceback": tb,
-        }
-
-
-@app.post("/api/chat/stream")
-async def chat_stream(payload: ChatPayload) -> StreamingResponse:
-    async def event_generator():  # type: ignore[no-untyped-def]
-        sid = payload.session_id or str(uuid.uuid4())
-        session = sessions.setdefault(sid, {"messages": [], "state": None})
-        session["messages"].append({"role": "user", "content": payload.message})
-        yield f"data: {json.dumps({'type': 'start', 'session_id': sid})}\n\n"
-
-        try:
-            graph = build_graph()
-            goal = payload.message
-            if session.get("state"):
-                goal = session["state"].get("goal", payload.message)
-
-            for event in graph.stream(
-                {
-                    "goal": goal,
-                    "iterations": 0,
-                    "max_iterations": payload.max_iterations,
-                },
-                stream_mode="updates",
-            ):
-                for node_name, update in event.items():
-                    update_data = {
-                        k: str(v)[:200]
-                        for k, v in update.items()
-                        if k != "messages"
-                    }
-                    yield f"data: {json.dumps({'type': 'node', 'node': node_name, 'update': update_data})}\n\n"
-
-            result = graph.invoke(
-                {
-                    "goal": goal,
-                    "iterations": 0,
-                    "max_iterations": payload.max_iterations,
-                }
-            )
-            draft = str(result.get("draft", ""))
-            notes = str(result.get("notes", ""))
-            session["state"] = result
-
-            if draft:
-                reply = f"**研究笔记：**\n\n{notes}\n\n---\n\n**生成草稿：**\n\n{draft}"
-            else:
-                reply = f"**研究笔记：**\n\n{notes}"
-
-            session["messages"].append({"role": "assistant", "content": reply})
-            yield f"data: {json.dumps({'type': 'done', 'reply': reply, 'draft': draft, 'notes': notes})}\n\n"
-
-        except Exception as exc:
-            error_msg = f"❌ Agent 执行出错：{exc}"
-            session["messages"].append({"role": "assistant", "content": error_msg})
-            yield f"data: {json.dumps({'type': 'error', 'error': str(exc)})}\n\n"
-
-    return StreamingResponse(event_generator(), media_type="text/event-stream")  # type: ignore[no-untyped-call]
-
-
-@app.get("/api/chat/history/{session_id}")
-async def chat_history(session_id: str) -> dict[str, Any]:
-    session = sessions.get(session_id, {"messages": []})
-    return {"session_id": session_id, "messages": session["messages"]}
-
-
-@app.post("/api/chat/clear/{session_id}")
-async def chat_clear(session_id: str) -> dict[str, str]:
-    sessions.pop(session_id, None)
-    return {"status": "ok", "session_id": session_id}
-
-
-
-# ---------------------------------------------------------------------------
 # Vue SPA support
 # ---------------------------------------------------------------------------
 DIST_DIR = Path(__file__).parent / "static" / "dist"
@@ -776,8 +640,7 @@ async def serve_vue(request: Request, full_path: str):
     index_path = DIST_DIR / "index.html"
     if index_path.exists():
         return FileResponse(index_path, headers={"Cache-Control": "no-cache, no-store, must-revalidate"})
-    # Fallback to old template-based UI
-    return templates.TemplateResponse("dashboard.html", {"request": request})
+    raise HTTPException(503, "前端构建产物不存在，请先构建 frontend")
 
 if __name__ == "__main__":
     import uvicorn

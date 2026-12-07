@@ -62,3 +62,6 @@ api_router.include_router(projects_router)
 
 from cortexa.api.artifacts import router as artifacts_router
 api_router.include_router(artifacts_router)
+
+from cortexa.api.automations import router as automations_router
+api_router.include_router(automations_router)

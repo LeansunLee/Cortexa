@@ -2,7 +2,6 @@
 
 import asyncio
 import uuid
-from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -13,9 +12,6 @@ from sqlalchemy.exc import IntegrityError
 from cortexa.api.data import delete_capability, delete_credential, delete_data_source
 from cortexa.data import adapter
 from cortexa.memory.policy import EXPLICIT_RELEVANCE_FLOOR, MemoryConfig, relevance_threshold
-from cortexa.security.access import current_actor
-from cortexa.workflow import engine as workflow_engine
-from cortexa.workflow.engine import run_task
 
 
 def make_db(source, cap_ids=()):
@@ -86,66 +82,6 @@ def test_explicit_memories_recall_below_generic_threshold():
     assert 0.125 >= relevance_threshold(cfg, SimpleNamespace(source_mode='explicit'))
     assert relevance_threshold(cfg, SimpleNamespace(source_mode='inferred')) == cfg.relevance_threshold
     assert relevance_threshold(cfg, SimpleNamespace(source_mode=None)) == cfg.relevance_threshold
-
-
-class FakeSession:
-    def __init__(self, task, version):
-        self.task, self.version = task, version
-        self.objects = []
-
-    def add(self, item):
-        self.objects.append(item)
-
-    async def commit(self):
-        for item in self.objects:
-            if getattr(item, 'id', None) is None:
-                item.id = uuid.uuid4()
-            if getattr(item, 'created_at', None) is None:
-                item.created_at = datetime.now(timezone.utc)
-
-    async def refresh(self, _):
-        pass
-
-    async def scalar(self, _):
-        return self.version
-
-    async def rollback(self):
-        pass
-
-    async def get(self, model, ident):
-        if model.__name__ == 'Task':
-            return self.task
-        return next((item for item in self.objects if isinstance(item, model) and item.id == ident), None)
-
-
-def test_multi_step_run_persists_every_step_output(monkeypatch):
-    """Issue #3: shallow copies + dirty checking silently dropped steps 2+."""
-    first = SimpleNamespace(id=uuid.uuid4(), name='研究', model='test')
-    second = SimpleNamespace(id=uuid.uuid4(), name='撰写', model='test')
-    version = SimpleNamespace(id=uuid.uuid4())
-    task = SimpleNamespace(id=uuid.uuid4(), name='调研', description='', input_data={'prompt': '分析'}, status='pending', output_data={})
-    session = FakeSession(task, version)
-    monkeypatch.setattr(
-        workflow_engine, 'require_agent_use',
-        AsyncMock(side_effect=lambda db, agent_id: {first.id: first, second.id: second}[agent_id]),
-    )
-    monkeypatch.setattr(workflow_engine, '_build_system_prompt', lambda _: '系统提示')
-    monkeypatch.setattr(workflow_engine, 'annotate_usage', lambda **_: None)
-    outputs = iter(['第一步结果', '第二步结果'])
-    model = SimpleNamespace(ainvoke=AsyncMock(side_effect=lambda *_: SimpleNamespace(content=next(outputs))))
-    monkeypatch.setattr(workflow_engine, 'create_llm', lambda _: model)
-    token = current_actor.set(SimpleNamespace(user_id=uuid.uuid4()))
-    try:
-        run = asyncio.run(run_task(session, task, [('第一步', first.id), ('第二步', second.id)]))
-    finally:
-        current_actor.reset(token)
-    assert run.status == task.status == 'completed'
-    assert run.output_data['steps'] == {'第一步': '第一步结果', '第二步': '第二步结果'}
-    assert task.output_data['steps'] == run.output_data['steps']
-    # Per-step AgentRun snapshots stay frozen at their own step.
-    agent_runs = [item for item in session.objects if item.__class__.__name__ == 'AgentRun']
-    assert agent_runs[0].input_data['steps'] == {}
-    assert agent_runs[1].input_data['steps'] == {'第一步': '第一步结果'}
 
 
 class ProbeConn:

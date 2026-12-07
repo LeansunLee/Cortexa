@@ -9,7 +9,7 @@ from cortexa.db import models as m
 from .access import current_actor
 from cortexa.runtime.models import RuntimeGoal
 
-PRIVATE = (m.Conversation, m.Task, m.AgentRun, m.TaskRun, m.DataQuery, RuntimeGoal)
+PRIVATE = (m.Conversation, m.AgentRun, m.DataQuery, RuntimeGoal)
 
 
 def criteria(actor):
@@ -62,9 +62,6 @@ def criteria(actor):
         (m.DocumentChunk, "knowledge_base_id", m.KnowledgeBase),
         (m.ConversationMessage, "conversation_id", m.Conversation),
         (m.AgentCollaboration, "conversation_id", m.Conversation),
-        (m.WorkflowNode, "workflow_id", m.Workflow),
-        (m.WorkflowEdge, "workflow_id", m.Workflow),
-        (m.TaskRun, "task_id", m.Task),
         (m.DataSchema, "data_source_id", m.DataSource),
         (m.AgentDataBinding, "agent_id", m.Agent),
     ]

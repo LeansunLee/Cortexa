@@ -1,7 +1,6 @@
 """Agent CRUD + Version API."""
 
 from __future__ import annotations
-import json
 import uuid
 from pathlib import Path
 from datetime import datetime, timezone
@@ -638,119 +637,6 @@ def _build_system_prompt(agent: Agent) -> str:
             parts.append(f"- {field}: {desc}")
 
     return "\n".join(parts) if parts else "你是一个AI助手。"
-
-
-async def _retrieve_knowledge(agent, input_data: dict, db) -> str:
-    """Retrieve relevant knowledge using RAG with public KB priority rule.
-
-    Rule: When workspace public KBs and agent-specific KBs have conflicting
-    content, the public KB results take priority.
-    """
-    from cortexa.rag.retriever import retrieve_with_priority
-
-    kb_ids = agent.knowledge_base_ids or []
-    if not kb_ids:
-        return ""
-
-    # Extract search query from input data
-    query_text = ""
-    if isinstance(input_data, dict):
-        query_text = input_data.get("query", "") or input_data.get("question", "") or input_data.get("input", "")
-        if not query_text:
-            query_text = json.dumps(input_data, ensure_ascii=False)
-    else:
-        query_text = str(input_data)
-
-    if not query_text.strip():
-        return ""
-
-    # Retrieval with public KB priority
-    try:
-        results = await retrieve_with_priority(
-            db, kb_ids, query_text, top_k=5, min_score=0.3
-        )
-    except Exception as e:
-        print(f"[RAG] Priority retrieval failed, falling back to keyword: {e}")
-        return await _fallback_keyword_retrieval(agent, input_data, db)
-
-    if not results:
-        # Fallback to keyword if no results
-        return await _fallback_keyword_retrieval(agent, input_data, db)
-
-    context_parts = []
-    for r in results:
-        kb_type = (r.metadata or {}).get("kb_type", "unknown")
-        kb_label = "公共知识库" if kb_type == "public" else "Agent知识库"
-        context_parts.append(
-            f"### {r.document_name} [{kb_label}] (相关度: {r.score:.2f})\n{r.content[:1500]}"
-        )
-
-    return "\n\n".join(context_parts)
-
-
-async def _fallback_keyword_retrieval(agent, input_data: dict, db) -> str:
-    """Fallback keyword-based retrieval when vector search returns no results."""
-    from datetime import datetime
-    from zoneinfo import ZoneInfo
-    from sqlalchemy import or_
-    from cortexa.db.models import Document, KnowledgeBase
-
-    kb_ids = agent.knowledge_base_ids or []
-    query_text = ""
-    if isinstance(input_data, dict):
-        query_text = input_data.get("query", "") or input_data.get("question", "") or input_data.get("input", "")
-        if not query_text:
-            query_text = json.dumps(input_data, ensure_ascii=False)
-    else:
-        query_text = str(input_data)
-
-    if not query_text.strip():
-        return ""
-
-    all_docs = []
-    for kb_id_str in kb_ids:
-        try:
-            kid = uuid.UUID(kb_id_str)
-            query = select(Document).join(
-                KnowledgeBase, Document.knowledge_base_id == KnowledgeBase.id
-            ).where(
-                Document.knowledge_base_id == kid,
-                KnowledgeBase.status == "active",
-                Document.status == "active",
-                or_(
-                    Document.valid_until.is_(None),
-                    Document.valid_until >= datetime.now(ZoneInfo("Asia/Shanghai")).date(),
-                ),
-            )
-            result = await db.execute(query)
-            all_docs.extend(result.scalars().all())
-        except Exception:
-            continue
-
-    if not all_docs:
-        return ""
-
-    query_lower = query_text.lower()
-    keywords = set(query_lower.split())
-
-    scored = []
-    for doc in all_docs:
-        if not doc.content:
-            continue
-        content_lower = doc.content.lower()
-        score = sum(1 for kw in keywords if kw in content_lower)
-        if score > 0:
-            scored.append((score, doc))
-
-    scored.sort(key=lambda x: x[0], reverse=True)
-    top_docs = scored[:5] if scored else [(0, doc) for doc in all_docs[:3]]
-
-    context_parts = []
-    for _, doc in top_docs:
-        content_preview = doc.content[:1500] if len(doc.content) > 1500 else doc.content
-        context_parts.append(f"### {doc.name}\n{content_preview}")
-
-    return "\n\n".join(context_parts)
 
 
 def _validate_output(data: dict, schema: dict) -> list[str]:

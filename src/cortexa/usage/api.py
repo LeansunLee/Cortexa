@@ -28,6 +28,7 @@ SOURCES = {
     "knowledge": "知识库",
     "work": "工作",
     "workflow": "工作流",
+    "automation": "自动化",
     "data_assistant": "数据助手",
     "memory": "记忆",
     "system": "系统任务",

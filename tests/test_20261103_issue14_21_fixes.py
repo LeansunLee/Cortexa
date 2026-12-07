@@ -47,42 +47,14 @@ def test_issue14_conversation_summary_imports_user_from_security_models():
     assert "bugtest-工作A" in text and refs and refs[0]["name"] == "bugtest-工作A"
 
 
-def _decide(doc, query):
-    from cortexa.rag.relevance import select_documents
+def test_issue16_generic_phrase_recall_has_no_domain_gate():
+    """Recall is lexical; evidence grading is the independent judge's job (#16)."""
+    from cortexa.rag.bm25_search import bm25_rank
 
-    _, ranked = select_documents([doc], query, {str(doc.id): doc.content})
-    return ranked[0][0]
-
-
-def _doc(name, text):
-    return SimpleNamespace(id=uuid.uuid4(), name=name, content=text, metadata_json={})
-
-
-def test_issue16_generic_phrase_query_matches_document_containing_it():
-    """A query whose phrase is tagged as an unresolved entity must still hit a
-    document literally containing the phrase (#16)."""
-    hit = _doc("说明文档.txt", "Cortexa 冒烟测试知识文档。产品定位：AI 智能体管理平台。核心价值：企业级 AI Agent。")
-    decision = _decide(hit, "产品定位")
-    assert decision["eligible"] and decision["evidence_grade"] == "DIRECT"
-
-    interrogative = _decide(hit, "产品定位 是什么")
-    assert interrogative["eligible"] and interrogative["evidence_grade"] == "DIRECT"
-
-
-def test_issue16_absent_phrase_stays_excluded():
-    """When the queried terms are absent the gate still excludes the document."""
-    miss = _doc("无关文档.txt", "完全无关的其他内容。")
-    decision = _decide(miss, "产品定位")
-    assert not decision["eligible"]
-    assert "query_terms_absent" in decision["filter_reasons"]
-
-
-def test_issue16_business_entity_queries_keep_the_strict_gate():
-    """Hard entity queries must not be loosened by the lexical fast path."""
-    other = _doc("黑旗600清库复盘", "已执行清库120台")
-    decision = _decide(other, "金吉拉250清库案例")
-    assert not decision["eligible"]
-    assert "query_terms_absent" not in decision["filter_reasons"]
+    hit = "Cortexa 冒烟测试知识文档。产品定位：AI 智能体管理平台。"
+    miss = "完全无关的其他内容。"
+    assert bm25_rank("产品定位", [hit])
+    assert bm25_rank("产品定位", [miss]) == []
 
 
 def test_issue19_stream_sources_are_not_seeded_with_duplicate_work_refs():
