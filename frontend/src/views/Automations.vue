@@ -37,6 +37,7 @@
       <p v-if="!rows.length" class="empty">还没有自动化规则。新建后，系统会按你设置的时间自动创建并派发工作。</p>
     </template>
 
+    <Transition name="modal">
     <div v-if="editing" class="overlay" @click.self="editing = null">
       <form class="panel editor" role="dialog" aria-modal="true" aria-label="编辑自动化" @submit.prevent="save">
         <header class="editor-head"><h3>{{ editing.id ? '编辑自动化' : '新建自动化' }}</h3><button type="button" class="btn btn-ghost btn-sm" @click="editing = null">关闭</button></header>
@@ -102,7 +103,9 @@
         </footer>
       </form>
     </div>
+    </Transition>
 
+    <Transition name="modal">
     <div v-if="runsFor" class="overlay" @click.self="runsFor = null">
       <section class="panel runs" role="dialog" aria-modal="true" aria-label="运行记录">
         <header class="editor-head"><h3>运行记录 · {{ runsFor.name }}</h3><button type="button" class="btn btn-ghost btn-sm" @click="runsFor = null">关闭</button></header>
@@ -127,6 +130,7 @@
         <p v-else class="empty">还没有运行记录。</p>
       </section>
     </div>
+    </Transition>
   </div>
 </template>
 

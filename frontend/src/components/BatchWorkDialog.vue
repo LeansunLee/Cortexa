@@ -1,8 +1,9 @@
 <template>
   <Teleport v-if="pageTabActive" to="body">
-    <div class="batch-overlay" @click.self="$emit('close')">
+    <Transition name="modal" appear @after-leave="emit('close')">
+    <div v-if="present" class="batch-overlay" @click.self="requestClose">
       <form class="batch-editor" role="dialog" aria-modal="true" aria-labelledby="batch-editor-title" @submit.prevent="save">
-        <header><h2 id="batch-editor-title">批量派发工作</h2><button type="button" @click="$emit('close')" aria-label="关闭">×</button></header>
+        <header><h2 id="batch-editor-title">批量派发工作</h2><button type="button" @click="requestClose" aria-label="关闭">×</button></header>
 
         <label>所属项目<SearchSelect v-model="form.project_id" :options="projectOptions" placeholder="不属于项目" aria-label="所属项目" /></label>
         <label>标题 <input v-model="form.title" required maxlength="200" autofocus /></label>
@@ -26,13 +27,14 @@
         <p class="hint">当前将派发 <strong>{{ targets.length }}</strong> 名有效成员。</p>
         <p v-if="error" class="error" role="alert">{{ error }}</p>
         <footer>
-          <button type="button" class="btn btn-ghost" @click="$emit('close')">取消</button>
+          <button type="button" class="btn btn-ghost" @click="requestClose">取消</button>
           <button type="submit" class="btn btn-primary" :disabled="busy || !targets.length || !form.title.trim() || !form.goal.trim()">
             {{ busy ? '派发中…' : `派发 ${targets.length} 件工作` }}
           </button>
         </footer>
       </form>
     </div>
+    </Transition>
   </Teleport>
 </template>
 
@@ -46,6 +48,8 @@ import { membersInUnits } from '../utils/orgUnits'
 const pageTabActive = injectPageTab('pageTabActive', true)
 const props = defineProps({ projectId: { type: String, default: '' } })
 const emit = defineEmits(['close', 'saved'])
+const present = ref(true)
+function requestClose() { present.value = false }
 
 const units = ref([]), members = ref([]), projects = ref([])
 const error = ref(''), busy = ref(false), due = ref(''), plannedStart = ref('')

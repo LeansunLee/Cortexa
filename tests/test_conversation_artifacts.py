@@ -30,6 +30,34 @@ def test_save_document_tool_reports_turn_cap():
     assert len(created) == 3
 
 
+def test_derive_title_and_extension():
+    assert A.derive_title('# 12月销售打法\n正文') == '12月销售打法'
+    assert A.derive_title('## 第一行内容\n第二行') == '第一行内容'
+    assert A.derive_title('   \n') == '文档'
+    assert A.with_extension('方案') == '方案.md'
+    assert A.with_extension('方案.txt') == '方案.txt'
+    assert A.with_extension('') == '文档.md'
+
+
+def test_save_document_derives_missing_title_and_filename(monkeypatch):
+    from types import SimpleNamespace
+    captured = {}
+
+    async def fake_create(**kwargs):
+        captured.update(kwargs)
+        return SimpleNamespace(id=uuid.uuid4(), title=kwargs['title'], filename=kwargs['filename'], byte_size=8)
+
+    monkeypatch.setattr(A, 'create_artifact', fake_create)
+    tool = A.save_document_tool(uuid.uuid4(), uuid.uuid4(), uuid.uuid4(), None, [])[0]
+    result = asyncio.run(tool.ainvoke({'content': '# 12月销售打法\n正文'}))
+    assert result['success'] is True
+    assert captured['title'] == '12月销售打法'
+    assert captured['filename'] == '12月销售打法.md'
+    result = asyncio.run(tool.ainvoke({'title': '数据口径', 'filename': '口径', 'content': '正文'}))
+    assert result['success'] is True
+    assert captured['filename'] == '口径.md'
+
+
 def test_overwrite_writes_blob_and_measures(monkeypatch, tmp_path):
     monkeypatch.setattr(A, 'ROOT', tmp_path)
     ident = uuid.uuid4()

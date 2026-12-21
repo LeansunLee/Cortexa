@@ -441,6 +441,8 @@ async def save_provider(payload: ProviderPayload) -> dict[str, Any]:
 
     load_env()
 
+    return {"status": "ok", "name": payload.name}
+
 
 # ---------------------------------------------------------------------------
 # Create tables on startup

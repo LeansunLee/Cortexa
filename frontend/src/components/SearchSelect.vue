@@ -19,6 +19,7 @@
       <ChevronDown :size="16" class="search-select-chevron" />
     </button>
     <Teleport to="body">
+      <Transition name="pop">
       <div
         v-if="open"
         ref="menu"
@@ -49,6 +50,7 @@
           <p v-if="!filtered.length" class="search-select-empty">没有匹配的选项</p>
         </div>
       </div>
+      </Transition>
     </Teleport>
   </div>
 </template>

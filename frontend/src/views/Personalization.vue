@@ -153,7 +153,7 @@
           </div>
         </div>
       </div>
-      <p class="theme-preview-note">{{ tempTheme.mode === 'glass' ? (tempTheme.finish === 'frosted' ? '磨砂玻璃以乳白雾面、细颗粒和柔和漫反射弱化背景细节。' : '液态玻璃保留清晰背景，以锐利亮边和折射高光勾勒轮廓。') : '纹理轻覆于主色按钮。' }} 主题色会从鼠标位置映射到玻璃表面，文字随明暗外观自动调整。</p>
+      <p class="theme-preview-note">{{ tempTheme.mode === 'glass' ? (tempTheme.finish === 'frosted' ? '磨砂玻璃以乳白雾面、细颗粒和柔和漫反射弱化背景细节。' : '液态玻璃将背景融为饱和光斑、保证弹窗文字可读，以锐利亮边和折射高光勾勒轮廓。') : '纹理轻覆于主色按钮。' }} 主题色会从鼠标位置映射到玻璃表面，文字随明暗外观自动调整。</p>
       <div class="theme-actions">
         <span class="theme-hint" role="status">{{ themeSaveError || '已为你的账号自动保存，下次在此浏览器登录时继续使用。' }}</span>
         <button v-if="themeSaveError" class="btn btn-ghost btn-sm" @click="persistTheme">重试保存</button>

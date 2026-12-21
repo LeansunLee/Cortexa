@@ -24,8 +24,9 @@
         <p v-if="!visibleMembers.length" class="org-hint">暂无符合条件的成员。</p>
       </section>
     </div>
-    <Teleport v-if="pageTabActive && dialog" to="body">
-      <div class="org-overlay" @click.self="!saving && (dialog='')">
+    <Teleport v-if="pageTabActive" to="body">
+      <Transition name="modal" appear>
+      <div v-if="dialog" class="org-overlay" @click.self="!saving && (dialog='')">
         <form class="org-dialog" role="dialog" aria-modal="true" aria-labelledby="org-dialog-title" @submit.prevent="save" @keydown.esc="!saving && (dialog='')">
           <h2 id="org-dialog-title">{{ dialog==='unit' ? (form.id?'编辑部门':'新增部门') : `${form.display_name} · 成员职责` }}</h2>
           <template v-if="dialog==='unit'">
@@ -48,6 +49,7 @@
           <footer><button v-if="dialog==='unit' && form.id" type="button" class="btn" :disabled="saving" @click="removeUnit">删除部门</button><button type="button" class="btn" :disabled="saving" @click="dialog=''">取消</button><button class="btn btn-primary" :disabled="saving">{{ saving?'保存中…':'保存' }}</button></footer>
         </form>
       </div>
+      </Transition>
     </Teleport>
   </div>
 </template>

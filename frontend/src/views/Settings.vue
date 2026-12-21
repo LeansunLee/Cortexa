@@ -7,6 +7,7 @@
     </nav>
 
     <!-- Platform feature flags -->
+    <Transition name="fade-rise">
     <section v-if="can('config.manage')" v-show="activeTab === 'features'" class="card feature-flags-card" aria-labelledby="feature-flags-heading">
       <div class="card-header">
         <div>
@@ -26,8 +27,10 @@
         </label>
       </div>
     </section>
+    </Transition>
 
     <!-- Scenario model routing -->
+    <Transition name="fade-rise">
     <section v-if="can('config.manage')" v-show="activeTab === 'routing'" class="card model-routing-card" aria-labelledby="model-routing-heading">
       <div class="card-header">
         <div>
@@ -49,8 +52,10 @@
         />
       </div>
     </section>
+    </Transition>
 
     <!-- LLM Providers -->
+    <Transition name="fade-rise">
     <section v-show="activeTab === 'providers'" class="card llm-provider-card" aria-labelledby="llm-provider-heading">
       <div class="card-header llm-provider-header">
         <div>
@@ -113,9 +118,11 @@
         </div>
       </div>
     </section>
+    </Transition>
 
     <!-- Add/Edit Modal -->
     <Teleport to="body">
+    <Transition name="modal" appear>
     <div v-if="showModal" class="provider-modal-overlay" @click.self="showModal = false">
       <div class="modal-box modal-lg provider-modal" role="dialog" aria-modal="true" aria-labelledby="provider-modal-title">
         <div class="modal-header">
@@ -167,6 +174,7 @@
         </div>
       </div>
     </div>
+    </Transition>
     </Teleport>
 
     <!-- Toast -->

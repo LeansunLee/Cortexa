@@ -197,6 +197,7 @@ Glass 0 为实体内容面；Glass 1 为重要面板的弱玻璃；Glass 2 为�
 ### 玻璃材质与预设头像（2026-09-23）
 
 - 玻璃浮层（下拉、菜单、弹窗、@提及）两种质地：**液态**菜单约 60% 半透明底 + `blur(12px)`，保留背景与锐利亮边；**磨砂**菜单约 96% 半透明底 + `blur(38px)`，以更强模糊弱化背景。变量由 `utils/theme.js` 输出（`--glass-menu-background`、`--glass-menu-backdrop`）；闭合下拉和开关轨道分别使用控件级材质令牌。
+- 弹窗壳另覆一层质地（2026-12-12）：**液态**弹窗 4% 底色 + `blur(22px) saturate(170%)`，把背景融为饱和光斑保证正文可读，2px 折射亮边保留透镜身份；**磨砂**弹窗 10% 乳白底 + `blur(6px)` 均匀雾面、无亮边。两者靠「饱和光斑 + 亮边」与「乳白雾面」区分，不得靠提高不透明度解决穿透。
 - 浮层穿透（下层文字透过菜单可辨）必须用「增强背景模糊 + 适度底色透明度」解决，禁止以提高不透明度或改纯实底的方式处理——那会消灭玻璃质感。历史教训：`backdrop-filter: url(#svg-filter)` 折射方案在 Chromium 真实页面会静默失败（能力检测通过、渲染输出为空），已回退，重启前须验证浏览器渲染成熟度。
 - 智能体预设头像 17 个全部为多元化人物 SVG，经 `components/AgentAvatar.vue` 内联渲染跟随应用深浅主题（`html[data-theme]` 驱动 `.av-bg`，颜色由每个 SVG 根元素的 `--_av-bg-light/dark` 变量提供）；SVG 文件内嵌 `prefers-color-scheme` 供独立引用兜底；非预设路径自动回退 `<img>`。新增预设角色时同步更新 `Agents.vue` 的 `presetAvatars` 列表。
 - 卡片、面板、弹窗、徽章等历史页面已全面改用主题语义变量（`--surface/--surface2/--text/--border/--success/--danger`），禁止新增固定白色背景或仅浅色可读的灰色文字；回归入口 `frontend/tests/card-theme-audit.browser.cjs`（浅/深双主题断言）。

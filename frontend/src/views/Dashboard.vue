@@ -56,6 +56,7 @@
     </div>
 
     <!-- Edit Workspace Modal -->
+    <Transition name="modal">
     <div v-if="showEditModal && editingWorkspace" class="modal-overlay" @click.self="showEditModal = false">
       <div class="modal-box">
         <div class="modal-header">
@@ -87,8 +88,10 @@
         </div>
       </div>
     </div>
+    </Transition>
 
     <!-- Create Workspace Modal -->
+    <Transition name="modal">
     <div v-if="showCreateModal" class="modal-overlay" @click.self="showCreateModal = false">
       <div class="modal-box">
         <div class="modal-header">
@@ -120,6 +123,7 @@
         </div>
       </div>
     </div>
+    </Transition>
 
     <!-- Toast -->
   </div>

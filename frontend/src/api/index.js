@@ -275,6 +275,12 @@ export const dataApi = {
   listQueries: (params = {}) => api.get('/data/queries', { params }),
 }
 
+// Plugin API（外部项目插件）
+export const pluginApi = {
+  list: () => api.get('/plugins'),
+  overview: slug => api.get(`/plugins/${slug}/overview`),
+}
+
 api.interceptors.response.use(response => response, error => {
   // SSO 兑换期间尚未持有会话，首屏并行请求的 401 不能把用户踢去本地登录页
   const onSsoPage = location.pathname.endsWith('/dms-sso')

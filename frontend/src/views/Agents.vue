@@ -116,6 +116,7 @@
             </div>
 
             <!-- Avatar Crop Modal -->
+            <Transition name="modal">
             <div v-if="showCropModal" class="crop-modal-overlay" @click.self="cancelCrop">
               <div class="crop-modal">
                 <div class="crop-modal-header">
@@ -140,6 +141,7 @@
                 </div>
               </div>
             </div>
+            </Transition>
             <div class="form-group">
               <label>Agent 名称 *</label>
               <input v-model="editingAgent.name" placeholder="例如：Peter、产品经理" />

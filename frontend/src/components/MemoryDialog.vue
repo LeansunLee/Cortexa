@@ -1,6 +1,7 @@
 <template>
   <Teleport v-if="pageActive" to="body">
-    <div class="modal-overlay memory-overlay" @click.self="close">
+    <Transition name="modal" appear @after-leave="emit('close')">
+    <div v-if="present" class="modal-overlay memory-overlay" @click.self="close">
       <section ref="dialog" class="modal memory-dialog" role="dialog" aria-modal="true" :aria-labelledby="titleId" tabindex="-1">
         <header class="modal-header">
           <h3 :id="titleId">{{ title }}</h3>
@@ -10,6 +11,7 @@
         <footer v-if="$slots.footer" class="modal-footer"><slot name="footer" /></footer>
       </section>
     </div>
+    </Transition>
   </Teleport>
 </template>
 <script>
@@ -36,7 +38,8 @@ function unlockScroll() {
   if (!scrollLocks.size) document.body.style.overflow = unlockedOverflow
 }
 const focusable = () => [...(dialog.value?.querySelectorAll('button:not(:disabled),input:not(:disabled),textarea:not(:disabled),select:not(:disabled),a[href],summary,[tabindex="0"]') || [])].filter(el => el.getClientRects().length)
-function close() { if (!props.busy) emit('close') }
+const present = ref(true)
+function close() { if (!props.busy) present.value = false }
 function keydown(event) {
   if (!pageActive.value || event.defaultPrevented) return
   if (event.key === 'Escape') { event.preventDefault(); close() }

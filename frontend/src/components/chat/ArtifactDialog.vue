@@ -1,5 +1,6 @@
 <template>
   <Teleport to="body">
+    <Transition name="modal" appear>
     <div v-if="visible" class="artifact-overlay" :class="{ fullscreen }" @click.self="close" @keydown.esc="fullscreen ? (fullscreen = false) : close()">
       <section class="artifact-dialog" :class="{ fullscreen }" role="dialog" aria-modal="true" aria-labelledby="artifact-dialog-title">
         <header class="artifact-header">
@@ -60,6 +61,7 @@
         </footer>
       </section>
     </div>
+    </Transition>
   </Teleport>
 </template>
 

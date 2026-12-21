@@ -50,6 +50,10 @@
           <GraduationCap :size="18" />
           <span class="nav-text">技能库</span>
         </router-link>
+        <router-link v-if="auth.workspaceId" to="/plugins" class="nav-item" title="插件" aria-label="插件">
+          <Puzzle :size="18" />
+          <span class="nav-text">插件</span>
+        </router-link>
       </nav>
       <div class="sidebar-footer">
         <router-link v-if="canAdmin()" to="/access" class="nav-item" title="用户与权限" aria-label="用户与权限">
@@ -67,6 +71,7 @@
             <span class="user-name">{{ auth.user?.display_name }}</span>
             <ChevronUp :size="14" />
             </button>
+            <Transition name="pop">
             <div v-if="showUserMenu" id="account-dropdown" class="user-dropdown">
               <div class="user-dropdown-header">
                 <div class="user-avatar-lg">{{ auth.user?.display_name?.charAt(0) || 'U' }}</div>
@@ -89,6 +94,7 @@
                 <span>退出登录</span>
               </button>
             </div>
+            </Transition>
           </div>
       </div>
     </aside>
@@ -121,7 +127,7 @@
 import {
   ChartNoAxesCombined, FolderKanban, ClipboardList, LayoutDashboard, Bot, Calendar, BookOpen, Database,
   MessageSquare, Palette, Settings, ShieldCheck, KeyRound, LogOut, Bot as BotIcon, ChevronUp, X,
-  PanelLeftClose, PanelLeftOpen, Wrench, GraduationCap, CalendarClock
+  PanelLeftClose, PanelLeftOpen, Wrench, GraduationCap, CalendarClock, Puzzle
 } from 'lucide-vue-next'
 
 import { ref, onMounted, onUnmounted, watch, computed, nextTick, markRaw } from 'vue'
@@ -148,7 +154,7 @@ const pageTitles = {
   '/': '首页', '/projects': '项目', '/works': '工作', '/automations': '自动化', '/chat': '对话',
   '/my-agents': '我的 Agent', '/workspaces': '工作空间', '/agents': '智能体',
   '/knowledge': '空间知识库', '/data-sources': '数据源', '/settings': '系统配置',
-  '/personalization': '个性化设置', '/access': '用户与权限',
+  '/personalization': '个性化设置', '/access': '用户与权限', '/plugins': '插件',
 }
 const isIdentityPage = () => ['/login', '/change-password', '/dms-sso'].includes(route.path)
 function openCurrentTab() {
@@ -157,7 +163,7 @@ function openCurrentTab() {
   if (!pageTabs.value.some(tab => tab.location.fullPath === route.fullPath)) {
     pageTabs.value.push({
       id: ++nextTabId,
-      title: pageTitles[route.path] || (route.path.startsWith('/agent-operations/') ? 'Agent 运维' : route.path.startsWith('/projects/') ? '项目详情' : route.path.startsWith('/works/') ? '工作详情' : '页面'),
+      title: pageTitles[route.path] || (route.path.startsWith('/agent-operations/') ? 'Agent 运维' : route.path.startsWith('/projects/') ? '项目详情' : route.path.startsWith('/works/') ? '工作详情' : route.path.startsWith('/plugins/') ? '插件详情' : '页面'),
       location: markRaw(router.resolve(route.fullPath)),
     })
   }
@@ -339,6 +345,9 @@ watch(() => auth.user, user => { if (user && !user.must_change_password) loadWor
   --space-6: 24px;
   --control-height: 40px;
   --transition: 150ms ease;
+  --ease-out: cubic-bezier(.22, 1, .36, 1);
+  --motion-fast: 140ms;
+  --motion-base: 220ms;
 }
 
 :root[data-theme="dark"] {
@@ -668,7 +677,7 @@ a { text-decoration: none; color: inherit; }
   overflow-x: auto; scrollbar-width: thin; background: var(--surface);
   border-bottom: 1px solid var(--border);
 }
-.page-tab { display: flex; align-items: center; flex-shrink: 0; max-width: 220px; border-radius: 8px 8px 0 0; border-bottom: 2px solid transparent; color: var(--text2); }
+.page-tab { display: flex; align-items: center; flex-shrink: 0; max-width: 220px; border-radius: 8px 8px 0 0; border-bottom: 2px solid transparent; color: var(--text2); transition: background-color var(--transition), color var(--transition), border-color var(--transition); }
 .page-tab:hover { background: var(--surface2); }
 .page-tab.active { color: var(--navigation-color, var(--accent)); background: var(--navigation-background, var(--accent-light)); border-bottom-color: var(--navigation-color, var(--accent)); }
 .page-tab-label { min-width: 0; padding: 9px 12px; background: transparent; color: inherit; border: 0; font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; cursor: pointer; }

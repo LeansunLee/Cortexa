@@ -1,0 +1,44 @@
+# 外部项目插件清单。可见范围 = 工作空间 × 角色权限：
+#   permission  插件要求的权限码，角色不含该权限则不可见；
+#   source      数据源名称，只有登记了该数据源的工作空间可见（不填则所有工作空间可见）；
+#   workspaces  可选，按工作空间名称白名单进一步收窄。
+# 所有 sql 均为只读查询，由 Cortexa 以只读事务执行；不要写入任何用户输入。
+plugins:
+  - slug: moto-58
+    name: 58moto 车型库爬虫
+    description: 独立进程每日 04:00 抓取 58moto 车型参数，写入独立库 agentdevstu_moto；本页面只读展示抓取与滚动刷新进展。
+    kind: crawler
+    permission: plugins.use
+    source: 摩托车产品库
+    metrics:
+      - id: done
+        label: 已抓车型
+        display: number
+        sql: SELECT count(*) FROM models WHERE status = 'done'
+      - id: queue
+        label: 待抓队列
+        display: number
+        sql: SELECT count(*) FROM models WHERE status IN ('pending', 'failed')
+      - id: today
+        label: 今日刷新覆盖
+        display: progress
+        sql: SELECT count(*) FROM models WHERE last_crawled_at >= date_trunc('day', now())
+        total_sql: SELECT count(*) FROM models WHERE status = 'done'
+      - id: trims
+        label: 版本数
+        display: number
+        sql: SELECT count(*) FROM trims
+      - id: params
+        label: 参数行
+        display: number
+        sql: SELECT count(*) FROM params
+      - id: prices
+        label: 价格变动记录
+        display: number
+        sql: SELECT count(*) FROM price_history
+    trend:
+      label: 每日刷新车型数
+      sql: SELECT date_trunc('day', last_crawled_at) AS day, count(*) AS n FROM models WHERE last_crawled_at IS NOT NULL GROUP BY 1 ORDER BY 1 DESC LIMIT 14
+    runs:
+      label: 最近抓取批次
+      sql: SELECT id, kind, status, started_at, finished_at, stats FROM crawl_runs ORDER BY id DESC LIMIT 20

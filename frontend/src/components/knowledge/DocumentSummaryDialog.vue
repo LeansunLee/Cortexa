@@ -1,6 +1,7 @@
 <template>
   <Teleport to="body">
-    <div class="summary-overlay" @click.self="!saving && $emit('close')" @keydown.esc="!saving && $emit('close')">
+    <Transition name="modal" appear @after-leave="emit('close')">
+    <div v-if="present" class="summary-overlay" @click.self="requestClose" @keydown.esc="requestClose">
       <div class="summary-dialog" role="dialog" aria-modal="true" aria-labelledby="summary-title" @click.stop>
         <h3 id="summary-title">文档摘要</h3>
         <p class="document-title" :title="doc.name">{{ doc.name }}</p>
@@ -35,12 +36,13 @@
             <button type="button" class="btn btn-primary btn-sm save" :disabled="saving || !draft.trim() || draft.trim() === summaryText" @click="save">{{ saving ? '保存中…' : '保存' }}</button>
           </template>
           <template v-else>
-            <button type="button" class="btn btn-ghost btn-sm" @click="$emit('close')">关闭</button>
+            <button type="button" class="btn btn-ghost btn-sm" @click="requestClose">关闭</button>
             <button v-if="!readonly" type="button" class="btn btn-primary btn-sm save" :disabled="regenerating" @click="startEdit">{{ summaryText ? '编辑' : '手动填写' }}</button>
           </template>
         </div>
       </div>
     </div>
+    </Transition>
   </Teleport>
 </template>
 <script setup>
@@ -50,6 +52,8 @@ import { knowledgeApi } from '../../api'
 import { documentStatus, documentErrors, pending } from './documentStatus.js'
 const props = defineProps({ kbId: { type: String, required: true }, doc: { type: Object, required: true }, readonly: Boolean })
 const emit = defineEmits(['close', 'saved', 'queued'])
+const present = ref(true)
+function requestClose() { if (!saving.value) present.value = false }
 const editing = ref(false)
 const draft = ref('')
 const saving = ref(false)

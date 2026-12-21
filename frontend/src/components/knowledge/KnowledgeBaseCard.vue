@@ -1,6 +1,6 @@
 <template>
   <Teleport to="body" :disabled="!fullscreen">
-  <article class="knowledge-card" :class="{ 'menu-active': moreOpen, expanded, fullscreen }">
+  <article class="knowledge-card" :class="{ 'menu-active': moreOpen, expanded, fullscreen, 'fs-anim': fsAnim }" @animationend.self="fsAnim = false">
     <header class="card-heading">
       <div class="folder-icon"><FolderOpen :size="22" /></div>
       <div class="card-info"><div class="card-title-row"><button class="kb-root-link" type="button" :title="'全屏打开 ' + kb.name" @click="openFullscreen">{{ kb.name }}</button><div v-if="breadcrumbs.length" class="folder-breadcrumbs header-breadcrumbs"><template v-for="crumb in breadcrumbs" :key="crumb.id"><ChevronRight :size="13" /><button type="button" @click="navigateToFolder(crumb.id)">{{ crumb.name }}</button></template></div><button class="copy-path" type="button" :title="`复制：${readablePath}`" aria-label="复制当前知识库可读路径和 API 路径" @click="copyResourcePath"><Copy :size="14" /></button></div><p>{{ loading ? '正在读取文档…' : `${documents.length} 个文档` }}<span v-if="totalSize"> · {{ formatSize(totalSize) }}</span><span v-if="kb.description"> · {{ kb.description }}</span></p></div>
@@ -8,8 +8,9 @@
       <slot name="actions" />
       <button v-if="fullscreen" class="quiet fs-exit" type="button" aria-label="退出全屏" title="退出全屏（Esc）" @click="closeFullscreen"><Minimize2 :size="16" />退出全屏</button>
       <button v-else class="quiet" :aria-expanded="expanded" @click="expanded = !expanded"><ChevronUp v-if="expanded" :size="16" /><ChevronDown v-else :size="16" />{{ expanded ? '收起' : '展开' }}</button>
-      <div v-if="canManage" class="more-wrap" @click.stop><button class="icon" aria-label="更多知识库操作" title="更多" @click="toggleMenu('kb', kb.id)"><MoreHorizontal :size="18" /></button><div v-if="isMenuOpen('kb', kb.id)" class="resource-menu" role="menu"><button @click="openEditor('edit-kb', kb)"><Pencil :size="14" />编辑</button><button @click="toggleStatus(); closeMenu()"><Power :size="14" />{{ enabled ? '禁用知识库' : '启用知识库' }}</button><div class="menu-divider"></div><button class="danger" @click="confirmTarget = { type: 'kb', name: kb.name }; closeMenu()"><Trash2 :size="14" />删除知识库</button></div></div>
+      <div v-if="canManage" class="more-wrap" @click.stop><button class="icon" aria-label="更多知识库操作" title="更多" @click="toggleMenu('kb', kb.id)"><MoreHorizontal :size="18" /></button><Transition name="pop"><div v-if="isMenuOpen('kb', kb.id)" class="resource-menu" role="menu"><button @click="openEditor('edit-kb', kb)"><Pencil :size="14" />编辑</button><button @click="toggleStatus(); closeMenu()"><Power :size="14" />{{ enabled ? '禁用知识库' : '启用知识库' }}</button><div class="menu-divider"></div><button class="danger" @click="confirmTarget = { type: 'kb', name: kb.name }; closeMenu()"><Trash2 :size="14" />删除知识库</button></div></Transition></div>
     </header>
+    <Transition name="fade-rise">
     <div v-show="expanded" class="card-content">
       <div class="documents-toolbar">
         <label class="search"><Search :size="15" /><input v-model="search" placeholder="搜索整个知识库的文件名称" aria-label="搜索文件名称" /></label>
@@ -32,7 +33,8 @@
           <button v-if="item.hasChildren" type="button" class="tree-toggle" :aria-label="(expandedFolderIds.has(item.folder.id) ? '收起子文件夹 ' : '展开子文件夹 ') + item.folder.name" :aria-expanded="expandedFolderIds.has(item.folder.id)" @click.stop="toggleFolderExpansion(item.folder.id)"><ChevronRight :class="{ rotated: expandedFolderIds.has(item.folder.id) }" :size="13" /></button><span v-else class="tree-spacer"></span>
           <button type="button" class="tree-folder" :aria-current="currentFolderId === item.folder.id ? 'location' : undefined" @click="selectFolder(item.folder)"><Folder :size="16" class="folder-symbol" /><span class="tree-name">{{ item.folder.name }}</span><span class="tree-file-count">{{ item.count }}</span></button>
         </div></div></aside>
-        <div class="document-list" ref="documentListRef">
+        <Transition name="tab-swap" mode="out-in">
+        <div class="document-list" :key="(isFiltering ? 'search' : 'folder:' + currentFolderId) + ':' + listPage" ref="documentListRef">
         <div v-if="isFiltering" class="search-results-heading"><span role="status">整个知识库 · 找到 {{ currentDocuments.length }} 个文件</span><button type="button" class="quiet" @click="returnToBrowsing">返回文件夹浏览</button></div>
         <Transition name="batch-expand">
           <div v-if="expanded && totalSelectedCount" class="batch-toolbar" role="toolbar" aria-label="批量资源操作">
@@ -45,7 +47,7 @@
           </div>
         </Transition>
         <div v-if="!currentDocuments.length && !visibleFolders.length" class="empty empty-list"><Files :size="28" /><p>{{ isFiltering ? '整个知识库中没有匹配的文件' : readonly ? '此目录暂无文档' : '上传第一份文件，让知识库开始积累知识' }}</p></div>
-        <div v-for="folder in visibleFolders" :key="folder.id" class="folder-row"><input v-if="canManage" type="checkbox" :aria-label="`选择文件夹 ${folder.name}`" :checked="selectedFolderIds.includes(folder.id)" :disabled="uploading || deleting" @change="selectFolderResource(folder.id, $event.target.checked)" /><span v-else class="selection-spacer" aria-hidden="true"></span><button class="folder-open" type="button" @dblclick="navigateToFolder(folder.id)" @click="selectFolder(folder)"><span class="resource-type-icon folder-type"><Folder :size="18" class="folder-symbol" /></span><strong>{{ folder.name }}</strong><span class="folder-kind">文件夹</span></button><div v-if="canManage" class="more-wrap" @click.stop><button class="icon" title="更多文件夹操作" aria-label="更多文件夹操作" @click="toggleMenu('folder', folder.id)"><MoreHorizontal :size="18" /></button><div v-if="isMenuOpen('folder', folder.id)" class="resource-menu" role="menu"><button @click="openEditor('rename-folder', folder)"><Pencil :size="14" />重命名</button><button @click="openEditor('move-folder', folder)"><FolderInput :size="14" />移动到</button><div class="menu-divider"></div><button class="danger" @click="removeFolder(folder); closeMenu()"><Trash2 :size="14" />删除文件夹</button></div></div></div>
+        <div v-for="folder in visibleFolders" :key="folder.id" class="folder-row"><input v-if="canManage" type="checkbox" :aria-label="`选择文件夹 ${folder.name}`" :checked="selectedFolderIds.includes(folder.id)" :disabled="uploading || deleting" @change="selectFolderResource(folder.id, $event.target.checked)" /><span v-else class="selection-spacer" aria-hidden="true"></span><button class="folder-open" type="button" @dblclick="navigateToFolder(folder.id)" @click="selectFolder(folder)"><span class="resource-type-icon folder-type"><Folder :size="18" class="folder-symbol" /></span><strong>{{ folder.name }}</strong><span class="folder-kind">文件夹</span></button><div v-if="canManage" class="more-wrap" @click.stop><button class="icon" title="更多文件夹操作" aria-label="更多文件夹操作" @click="toggleMenu('folder', folder.id)"><MoreHorizontal :size="18" /></button><Transition name="pop"><div v-if="isMenuOpen('folder', folder.id)" class="resource-menu" role="menu"><button @click="openEditor('rename-folder', folder)"><Pencil :size="14" />重命名</button><button @click="openEditor('move-folder', folder)"><FolderInput :size="14" />移动到</button><div class="menu-divider"></div><button class="danger" @click="removeFolder(folder); closeMenu()"><Trash2 :size="14" />删除文件夹</button></div></Transition></div></div>
         <div v-for="doc in visibleDocuments" :key="doc.id" class="document-row" :class="{ expired: isExpired(doc), located: locatedDocumentId === doc.id }" :data-document-id="doc.id" tabindex="-1">
           <input type="checkbox" :aria-label="`选择 ${doc.name}`" :checked="selectedIds.includes(doc.id)" :disabled="uploading || deleting" @change="selectDocument(doc.id, $event.target.checked)" />
           <span class="resource-type-icon file-type" :class="typeClass(doc.name)">{{ extension(doc.name) }}</span>
@@ -64,11 +66,13 @@
           </div>
           <button class="quiet preview-action" @click="preview = doc"><Eye :size="15" />预览</button>
           <button class="quiet summary-action" @click="summaryTarget = doc"><ScrollText :size="15" />摘要</button>
-          <div class="more-wrap" @click.stop><button class="icon" :aria-label="`更多文件操作 ${doc.name}`" title="更多" @click="toggleMenu('doc', doc.id)"><MoreHorizontal :size="18" /></button><div v-if="isMenuOpen('doc', doc.id)" class="resource-menu resource-menu-right" role="menu"><button @click="openDocInfo(doc); closeMenu()"><Info :size="14" />简介</button><button @click="downloadDocuments(doc); closeMenu()"><Download :size="14" />下载</button><button v-if="canEdit(doc)" @click="openEditor('rename-doc', doc)"><Pencil :size="14" />重命名</button><button v-if="canEdit(doc)" @click="openEditor('move-doc', doc)"><FolderInput :size="14" />移动到</button><button v-if="canEdit(doc)" @click="validityTarget = doc; closeMenu()"><CalendarClock :size="14" />{{ isExpired(doc) ? '续期' : '修改有效期' }}</button><button v-if="canManage && canPush && kb.agent_id" @click="pushTarget = doc; closeMenu()"><Share2 :size="14" />推送到公共库</button><button v-if="canEdit(doc) && doc.metadata_json?.extraction_status === 'error'" @click="retryExtraction(doc); closeMenu()">重试识别</button><button v-if="canEdit(doc) && doc.metadata_json?.index_status === 'error'" @click="retryIndex(doc); closeMenu()">重试索引</button><div class="menu-divider"></div><button v-if="canEdit(doc)" class="danger" @click="confirmTarget = { type: 'doc', id: doc.id, name: doc.name }; closeMenu()"><Trash2 :size="14" />删除文件</button></div></div>
+          <div class="more-wrap" @click.stop><button class="icon" :aria-label="`更多文件操作 ${doc.name}`" title="更多" @click="toggleMenu('doc', doc.id)"><MoreHorizontal :size="18" /></button><Transition name="pop"><div v-if="isMenuOpen('doc', doc.id)" class="resource-menu resource-menu-right" role="menu"><button @click="openDocInfo(doc); closeMenu()"><Info :size="14" />简介</button><button @click="downloadDocuments(doc); closeMenu()"><Download :size="14" />下载</button><button v-if="canEdit(doc)" @click="openEditor('rename-doc', doc)"><Pencil :size="14" />重命名</button><button v-if="canEdit(doc)" @click="openEditor('move-doc', doc)"><FolderInput :size="14" />移动到</button><button v-if="canEdit(doc)" @click="validityTarget = doc; closeMenu()"><CalendarClock :size="14" />{{ isExpired(doc) ? '续期' : '修改有效期' }}</button><button v-if="canManage && canPush && kb.agent_id" @click="pushTarget = doc; closeMenu()"><Share2 :size="14" />推送到公共库</button><button v-if="canEdit(doc) && doc.metadata_json?.extraction_status === 'error'" @click="retryExtraction(doc); closeMenu()">重试识别</button><button v-if="canEdit(doc) && doc.metadata_json?.index_status === 'error'" @click="retryIndex(doc); closeMenu()">重试索引</button><div class="menu-divider"></div><button v-if="canEdit(doc)" class="danger" @click="confirmTarget = { type: 'doc', id: doc.id, name: doc.name }; closeMenu()"><Trash2 :size="14" />删除文件</button></div></Transition></div>
         </div>
         <div v-if="currentDocuments.length > pageSize" class="list-pagination"><span>共 {{ currentDocuments.length }} 个文件 · 每页 {{ pageSize }} 个</span><button :disabled="listPage === 1" @click="listPage--">上一页</button><span>{{ listPage }} / {{ pageCount }}</span><button :disabled="listPage === pageCount" @click="listPage++">下一页</button></div>
-        </div></div>
+        </div>
+        </Transition></div>
       </div>
+      </Transition>
     <DocumentPreview v-if="preview" :key="preview.id" :kb-id="kb.id" :doc-id="preview.id" :name="preview.name" :readonly="readonly" @close="preview = null" />
     <PushDocumentDialog v-if="pushTarget" :kb="kb" :doc="pushTarget" @close="pushTarget = null" @pushed="$emit('pushed', $event)" />
     <DocumentValidityDialog v-if="validityTarget" :kb-id="kb.id" :doc="validityTarget" @close="validityTarget = null" @saved="validitySaved" />
@@ -76,6 +80,7 @@
     <CreateTextDocDialog v-if="createTextDocTarget" :kb-id="kb.id" :folder-id="currentFolderId" @close="createTextDocTarget = false" @created="onTextDocCreated" />
     <ConfirmDialog v-if="confirmTarget" :title="confirmTarget.type === 'kb' ? '删除知识库？' : confirmTarget.type === 'batch' ? '批量删除资源？' : '删除文档？'" :message="confirmationMessage" :busy="deleting" @cancel="confirmTarget = null" @confirm="performDelete" />
     <Teleport v-if="pageTabActive" to="body">
+      <Transition name="modal" appear>
       <div v-if="infoTarget" class="editor-overlay" @click.self="infoTarget = null" @keydown.esc.stop="infoTarget = null">
         <div class="resource-editor doc-info" role="dialog" aria-modal="true" :aria-label="`${infoTarget.name} 的简介`">
           <div class="editor-heading">
@@ -96,6 +101,8 @@
           </div>
         </div>
       </div>
+      </Transition>
+      <Transition name="modal" appear>
       <div v-if="editor" class="editor-overlay" @click.self="closeEditor" @keydown.esc.stop="closeEditor" @keydown.tab="trapEditorFocus">
         <form ref="editorForm" class="resource-editor" role="dialog" aria-modal="true" :aria-labelledby="'resource-editor-title-' + kb.id" @submit.prevent="submitEditor">
           <div class="editor-heading">
@@ -120,6 +127,7 @@
           </div>
         </form>
       </div>
+      </Transition>
     </Teleport>
   </article>
   </Teleport>
@@ -147,6 +155,8 @@ let editorPreviousFocus
 const documents = ref([]), loading = ref(false), loadError = ref(''), expanded = ref(false), uploading = ref(false), search = ref(''), typeFilter = ref(null), listPage = ref(1), preview = ref(null), confirmTarget = ref(null), deleting = ref(false)
 // 全屏浏览：点知识库标题把整张卡（展开后的 UI）Teleport 到 body 全屏化。
 const fullscreen = ref(false)
+const fsAnim = ref(false)
+watch(fullscreen, () => { fsAnim.value = true })
 function openFullscreen() {
   if (fullscreen.value) { navigateToFolder(null); return }
   expanded.value = true
@@ -503,6 +513,8 @@ onBeforeUnmount(() => { document.removeEventListener('click', handleDocumentClic
 .editor-actions .btn{min-height:36px;justify-content:center}
 @media(max-width:760px){.resource-layout{grid-template-columns:1fr;align-items:start}.folder-tree{border-right:0;border-bottom:1px solid var(--border,#eef2f7);padding:0 0 10px;max-height:190px;overflow:auto}.tree-root,.tree-item{display:inline-flex;width:auto;min-width:150px;margin-right:3px}.folder-tree{white-space:nowrap}}@media(max-width:640px){.folder-kind{display:none}.resource-menu{position:fixed;right:12px;top:auto;margin-top:4px}}
 .knowledge-card{position:relative;z-index:1;overflow:visible}.knowledge-card.menu-active{z-index:30}
+.knowledge-card.fs-anim{animation:fade-rise-in var(--motion-base,220ms) var(--ease-out,ease-out)}
+.resource-layout{transition:grid-template-columns var(--motion-base,220ms) var(--ease-out,ease-out),gap var(--motion-base,220ms) var(--ease-out,ease-out)}
 .knowledge-card.fullscreen{position:fixed;inset:0;z-index:1200;border:0;border-radius:0;overflow-y:auto;padding-bottom:48px;box-shadow:none}
 .knowledge-card.fullscreen .card-heading{position:sticky;top:0;z-index:12;background:var(--surface,#fff);border-bottom:1px solid var(--border,#e2e8f0);padding:15px 28px}
 .knowledge-card.fullscreen .card-content{padding:16px 28px 0}
@@ -533,7 +545,7 @@ onBeforeUnmount(() => { document.removeEventListener('click', handleDocumentClic
 .copy-path{width:28px;height:28px;display:inline-grid;place-items:center;flex:0 0 28px;border:0;border-radius:6px;background:transparent;color:var(--text3,#64748b);cursor:pointer}
 .copy-path:hover,.copy-path:focus-visible{background:var(--surface2,#f1f5f9);color:var(--primary,#6366f1);outline:none}
 @media(max-width:640px){.selection-spacer{width:18px;flex-basis:18px}.resource-type-icon{width:42px;height:44px;flex-basis:42px}.folder-open{gap:7px}.summary-action{font-size:0;gap:0}.kb-root-link{max-width:42vw}.header-breadcrumbs{max-width:38vw}.header-breadcrumbs button{max-width:110px}.batch-toolbar{overflow-x:auto;flex-wrap:nowrap}.batch-toolbar button,.batch-select-page{padding:5px 7px;white-space:nowrap}}
-@media(prefers-reduced-motion:reduce){.batch-expand-enter-active,.batch-expand-leave-active{transition:none}}
+@media(prefers-reduced-motion:reduce){.batch-expand-enter-active,.batch-expand-leave-active{transition:none}.knowledge-card.fs-anim{animation:none}.resource-layout{transition:none}}
 .tree-item{padding-top:0;padding-bottom:0;cursor:default;gap:4px}
 .tree-toggle,.tree-folder{display:flex;align-items:center;border:0;background:transparent;color:inherit;font:inherit;cursor:pointer;border-radius:4px}
 .tree-toggle{justify-content:center;flex:0 0 20px;width:20px;height:28px;padding:0}

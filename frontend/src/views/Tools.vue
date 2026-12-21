@@ -57,6 +57,7 @@
     </article>
 
     <!-- 站点收敛弹窗（联网搜索） -->
+    <Transition name="modal">
     <div v-if="showSitePolicy" class="modal-overlay" @click.self="showSitePolicy = false">
       <div class="modal modal-wide">
         <div class="modal-heading">
@@ -102,8 +103,10 @@
         </div>
       </div>
     </div>
+    </Transition>
 
     <!-- 搜索服务配置弹窗（联网搜索） -->
+    <Transition name="modal">
     <div v-if="showSearchCfg" class="modal-overlay" @click.self="showSearchCfg = false">
       <div class="modal modal-wide">
         <div class="modal-heading">
@@ -154,8 +157,10 @@
         </div>
       </div>
     </div>
+    </Transition>
 
     <!-- Create / Edit Modal -->
+    <Transition name="modal">
     <div v-if="showEditor" class="modal-overlay" @click.self="showEditor = false">
       <div class="modal modal-wide">
         <div class="modal-heading">
@@ -301,8 +306,10 @@
         </div>
       </div>
     </div>
+    </Transition>
 
     <!-- Import manifest modal -->
+    <Transition name="modal">
     <div v-if="showImport" class="modal-overlay" @click.self="showImport = false">
       <div class="modal">
         <div class="modal-heading">
@@ -320,8 +327,10 @@
         </div>
       </div>
     </div>
+    </Transition>
 
     <!-- Bind agents modal -->
+    <Transition name="modal">
     <div v-if="binding" class="modal-overlay" @click.self="binding = null">
       <div class="modal">
         <div class="modal-heading">
@@ -341,6 +350,7 @@
         </div>
       </div>
     </div>
+    </Transition>
   </div>
 </template>
 

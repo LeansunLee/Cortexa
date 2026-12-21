@@ -38,6 +38,20 @@ def detect_format(filename: str) -> str:
     return "markdown" if filename.lower().endswith((".md", ".markdown")) else "text"
 
 
+def derive_title(content: str) -> str:
+    for line in content.splitlines():
+        text = re.sub(r"^#{1,6}\s*", "", line.strip()).strip()
+        if text:
+            return text[:200]
+    return "文档"
+
+
+def with_extension(name: str) -> str:
+    if name.lower().endswith((".md", ".markdown", ".txt")):
+        return name
+    return (name[:248].rstrip(". ") or "文档") + ".md"
+
+
 async def create_artifact(
     *,
     workspace_id,
@@ -123,8 +137,8 @@ def overwrite(artifact_id: uuid.UUID, content: str) -> tuple[int, str]:
 
 class SaveDocumentInput(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True)
-    title: str = Field(min_length=1, max_length=200, description="文档标题")
-    filename: str = Field(min_length=1, max_length=255, description="文件名，需带 .md 或 .txt 扩展名")
+    title: str | None = Field(default=None, max_length=200, description="文档标题；可省略，省略时自动取正文首个标题或首行")
+    filename: str | None = Field(default=None, max_length=255, description="文件名，需带 .md 或 .txt 扩展名；可省略，省略时按标题自动生成")
     content: str = Field(min_length=1, max_length=200000, description="文档完整内容（Markdown 或纯文本），必须成文而非提纲")
 
 
@@ -132,9 +146,11 @@ def save_document_tool(conversation_id, workspace_id, owner_user_id, agent_id=No
     """Per-turn save_document tool; created collects artifact ids for message binding."""
     created = created if created is not None else []
 
-    async def save(title: str, filename: str, content: str) -> dict:
+    async def save(title: str | None = None, filename: str | None = None, content: str = "") -> dict:
         if len(created) >= MAX_PER_TURN:
             return {"success": False, "error": f"本轮产出物已达上限（{MAX_PER_TURN} 个），请合并内容后再保存"}
+        title = (title or "").strip() or derive_title(content)
+        filename = with_extension((filename or "").strip() or safe_filename(title))
         try:
             artifact = await create_artifact(
                 workspace_id=workspace_id,

@@ -43,7 +43,7 @@ await page.getByRole('button',{name:'冰川蓝',exact:false}).click();
  assert.deepEqual(glassSaved,{value:'#009EFF',mode:'glass',finish:'clear'});
  assert.match(await page.locator('.theme-color-item.active .color-preview').evaluate(e=>getComputedStyle(e).backgroundImage),/radial-gradient/);
  assert.match(await page.locator('.theme-demo-button').evaluate(e=>getComputedStyle(e).backgroundImage),/radial-gradient/);
- assert.match(await page.locator('.theme-demo-button').evaluate(e=>getComputedStyle(e).backdropFilter),/blur\(14px\)/);
+ assert.match(await page.locator('.theme-demo-button').evaluate(e=>getComputedStyle(e).backdropFilter),/blur\(8px\)/);
  const demoButton=page.locator('.theme-demo-button');
  const box=await demoButton.boundingBox();
  await page.mouse.move(box.x + 8, box.y + 8);

@@ -5,6 +5,7 @@
       <div class="upload-symbol"><UploadCloud :size="24" /></div>
       <div class="upload-copy"><strong>上传知识文件</strong></div>
     </div>
+    <Transition name="fade-rise">
     <div v-if="items.length" class="queue" aria-live="polite">
       <div class="queue-summary"><strong>{{ busy ? '正在上传' : '上传结果' }}</strong><span>{{ succeeded }} 成功 / {{ failed }} 失败 / 共 {{ items.length }} 个</span><button v-if="!busy" @click="items = []">收起结果</button></div>
       <div class="total-track" role="progressbar" aria-label="整体上传进度" :aria-valuenow="overall" aria-valuemin="0" aria-valuemax="100"><i :style="{ width: overall + '%' }" /></div>
@@ -16,6 +17,7 @@
         </div>
       </div>
     </div>
+    </Transition>
   </div>
 </template>
 <script setup>

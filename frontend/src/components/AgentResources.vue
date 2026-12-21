@@ -5,6 +5,7 @@
     <p v-if="loading" class="empty">正在加载 Agent 资源…</p>
     <p v-if="management && ['knowledge', 'tools'].includes(tab)" class="save-hint">绑定调整保存后生效；若同时修改 Agent 配置，需重新发布。</p>
     <template v-if="resources">
+      <Transition name="fade-rise">
       <section v-show="tab === 'knowledge'" class="resource-stack">
         <div class="resource-panel">
           <div class="section-heading">
@@ -30,6 +31,8 @@
           <div v-if="!management && sharedKnowledge.length" class="panel-actions"><button class="btn btn-primary" :disabled="!!busy || !canEdit || !knowledgeChanged" @click="saveKnowledge">{{ busy === 'knowledge' ? '保存中…' : '保存知识库绑定' }}</button></div>
         </div>
       </section>
+      </Transition>
+      <Transition name="fade-rise">
       <section v-show="tab === 'tools'" class="resource-stack tools-section">
         <slot name="tools-prefix" />
         <form class="resource-panel tools-panel" @submit.prevent="saveTools">
@@ -41,6 +44,8 @@
           </fieldset>
         </form>
       </section>
+      </Transition>
+      <Transition name="fade-rise">
       <section v-show="tab === 'data'" class="resource-panel">
         <div class="section-heading"><div><h3>数据能力</h3><p class="hint">绑定已配置的数据能力，调整即时生效。</p></div></div>
         <form v-if="canData && unboundCapabilities.length" class="inline-form data-binding-form" @submit.prevent="bindData">
@@ -55,10 +60,13 @@
           </article>
         </div>
       </section>
+      </Transition>
+      <Transition name="fade-rise">
       <section v-if="tab === 'memory'" class="resource-panel">
         <AgentMemory v-if="can('agent.operate')" :agent-id="agentId" />
         <p v-else class="hint">需要 Agent 运维权限才能管理记忆；使用 Agent 时会自动召回授权范围内的记忆。</p>
       </section>
+      </Transition>
     </template>
     <CreateAgentKnowledgeDialog v-if="showCreateKnowledge" :agent-id="agentId" :management="management" @close="showCreateKnowledge = false" @created="knowledgeCreated" />
   </div>

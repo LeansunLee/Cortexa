@@ -1,6 +1,7 @@
 <template>
   <Teleport to="body">
-    <div class="validity-overlay" @click.self="!saving && $emit('close')" @keydown.esc="!saving && $emit('close')">
+    <Transition name="modal" appear @after-leave="emit('close')">
+    <div v-if="present" class="validity-overlay" @click.self="requestClose" @keydown.esc="requestClose">
       <form class="validity-dialog" role="dialog" aria-modal="true" aria-labelledby="validity-title" @submit.prevent="save">
         <h3 id="validity-title">{{ expired ? '续期文档' : '设置文档有效期' }}</h3>
         <p class="document-title" :title="doc.name">{{ doc.name }}</p>
@@ -9,9 +10,10 @@
         <label v-if="mode === 'date'" class="date-field">有效日期<input v-model="dateValue" type="date" required autofocus /></label>
         <p v-if="mode === 'date' && dateValue && dateValue < today" class="warning">该日期已经过去，保存后文件会立即标记为过期，并停止被 Agent 检索。</p>
         <p class="hint">过期文件仍可下载和在线预览，也可以随时续期。</p>
-        <div class="actions"><button type="button" class="btn btn-ghost btn-sm" :disabled="saving" @click="$emit('close')">取消</button><button type="submit" class="btn btn-primary btn-sm save" :disabled="saving || (mode === 'date' && !dateValue)">{{ saving ? '保存中…' : '保存' }}</button></div>
+        <div class="actions"><button type="button" class="btn btn-ghost btn-sm" :disabled="saving" @click="requestClose">取消</button><button type="submit" class="btn btn-primary btn-sm save" :disabled="saving || (mode === 'date' && !dateValue)">{{ saving ? '保存中…' : '保存' }}</button></div>
       </form>
     </div>
+    </Transition>
   </Teleport>
 </template>
 <script setup>
@@ -19,6 +21,8 @@ import { ref, computed } from 'vue'
 import { knowledgeApi } from '../../api'
 const props = defineProps({ kbId: { type: String, required: true }, doc: { type: Object, required: true } })
 const emit = defineEmits(['close', 'saved'])
+const present = ref(true)
+function requestClose() { if (!saving.value) present.value = false }
 const shanghaiDate = () => { const parts = Object.fromEntries(new Intl.DateTimeFormat('en', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(new Date()).map(part => [part.type, part.value])); return `${parts.year}-${parts.month}-${parts.day}` }
 const today = shanghaiDate()
 const mode = ref(props.doc.valid_until ? 'date' : 'forever')

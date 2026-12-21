@@ -223,6 +223,8 @@ async def authorize_request(request: Request):
         return  # Workspace membership above; Work service validates participants and actions.
     if module == "automations":
         return  # Workspace membership above; API enforces owner/manager visibility.
+    if module == "plugins":
+        return  # Workspace membership above; each plugin enforces its declared permission.
     if module == "agents":
         if method == "GET":
             require("agent.read")

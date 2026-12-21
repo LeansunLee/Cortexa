@@ -244,6 +244,9 @@ class GoalLoop:
             collaboration_mode=self.state.collaboration_mode,
             limits=self.state.limits.model_dump(),
         )
+        # Cancellation can land before the first loop iteration assigns it; the
+        # handler below must not raise UnboundLocalError over the CancelledError.
+        round_text = ""
         try:
             while self.state.status == GoalStatus.RUNNING:
                 await self.authorize()
@@ -693,6 +696,20 @@ class GoalLoop:
                                         continue
                                     raise RuntimeHalt("invalid_collaboration_arguments", status=GoalStatus.BLOCKED, next_action="FAIL") from validation_error
                                 result_text = "请补充或修正工具参数：" + "、".join(fields)
+                                if self.state.runtime_role == "CHILD":
+                                    # 协作子任务不能停车等用户补工具参数：先给一次有界重试，
+                                    # 仍失败则放弃该调用、让子模型把正文直接交回父级。
+                                    if self.budget.remaining("max_replans") > 0 and phase != BudgetPhase.FINALIZING:
+                                        self.budget.reserve(max_replans=1)
+                                        self.state.next_action = "REPLAN"
+                                        result_text += "。请按工具 Schema 补齐参数后重试；若无法补齐，请直接在正文中输出内容。"
+                                        self.record("Invalid tool arguments rejected for bounded correction", fields=fields)
+                                        continue
+                                    self.state.partial = True
+                                    self.payload["force_finalizing"] = True
+                                    result_text += "。该工具调用已放弃，请直接在正文中输出完整内容。"
+                                    self.record("Invalid tool arguments dropped for child wrap-up", fields=fields)
+                                    continue
                                 self.payload["waiting_message"] = result_text
                                 await self.begin(Action(kind="CAPABILITY", capability_id=cap.id))
                                 observation = Observation(
@@ -846,7 +863,7 @@ class GoalLoop:
                                 self.payload["waiting_message"] = result_text
                             if (
                                 status == "NOT_READY"
-                                and cache[fingerprint].get("repairable")
+                                and (cache.get(fingerprint) or {}).get("repairable")
                                 and self.state.consumed.get("max_replans", 0) < self.state.limits.max_replans
                                 and self.budget.phase() == BudgetPhase.NORMAL
                             ):

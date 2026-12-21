@@ -702,6 +702,36 @@ def test_invalid_optional_tool_args_fall_back_to_defaults_and_execute():
     assert web.invoke.await_args.args[0] == {"city": "杭州"}
 
 
+def test_child_invalid_tool_args_wrap_up_with_body_instead_of_waiting():
+    state = GoalState(limits=effective_limits({"max_replans": 0}), runtime_role="CHILD")
+    loop, _, _ = make_loop(state=state)
+    web = binding(kind=CapabilityType.WEB)
+    malformed = AIMessageChunk(content="", tool_calls=[{"id": "a", "name": "query", "args": {}}])
+    model = FakeModel([[malformed], [AIMessageChunk(content="完整方案正文")]])
+    events = run(loop, model, [web])
+    assert loop.state.status == GoalStatus.COMPLETE
+    assert loop.state.partial is True
+    assert web.invoke.await_count == 0
+    assert [e["content"] for e in events if e["type"] == "token"] == ["完整方案正文"]
+    feedback = [m.content for m in messages_from_dict(loop.payload["messages"]) if getattr(m, "tool_call_id", None) == "a"]
+    assert len(feedback) == 1 and "放弃" in feedback[0] and "正文" in feedback[0]
+
+
+def test_child_invalid_tool_args_replan_once_then_wrap_up():
+    state = GoalState(limits=effective_limits({"max_replans": 1}), runtime_role="CHILD")
+    loop, _, _ = make_loop(state=state)
+    web = binding(kind=CapabilityType.WEB)
+    malformed = AIMessageChunk(content="", tool_calls=[{"id": "a", "name": "query", "args": {}}])
+    model = FakeModel([[malformed], [malformed], [AIMessageChunk(content="正文交付")]])
+    events = run(loop, model, [web])
+    assert loop.state.status == GoalStatus.COMPLETE
+    assert loop.state.consumed["max_replans"] == 1
+    assert web.invoke.await_count == 0
+    assert [e["content"] for e in events if e["type"] == "token"] == ["正文交付"]
+    feedback = [m.content for m in messages_from_dict(loop.payload["messages"]) if getattr(m, "tool_call_id", None) == "a"]
+    assert len(feedback) == 2 and "重试" in feedback[0] and "放弃" in feedback[1]
+
+
 def test_capability_failure_with_usable_results_wraps_up_instead_of_discarding():
     loop, _, _ = make_loop()
     adapter = CapabilityAdapter(

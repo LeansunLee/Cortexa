@@ -1,6 +1,7 @@
 <template>
   <Teleport v-if="pageTabActive" to="body">
-    <div class="textdoc-overlay" @click.self="close" @keydown="handleKey">
+    <Transition name="modal" appear @after-leave="emit('close')">
+    <div v-if="present" class="textdoc-overlay" @click.self="close" @keydown="handleKey">
       <section ref="dialog" class="textdoc-dialog" role="dialog" aria-modal="true" aria-labelledby="textdoc-title" tabindex="-1">
         <header class="textdoc-header">
           <div class="textdoc-icon"><FileText :size="23" /></div>
@@ -30,6 +31,7 @@
         </footer>
       </section>
     </div>
+    </Transition>
   </Teleport>
 </template>
 
@@ -46,8 +48,9 @@ const props = defineProps({
 const emit = defineEmits(['close', 'save', 'update:name', 'update:modelValue'])
 const pageTabActive = inject('pageTabActive', true)
 const dialog = ref(null), nameInput = ref(null)
+const present = ref(true)
 let previousFocus
-const close = () => { if (!props.saving) emit('close') }
+const close = () => { if (!props.saving) present.value = false }
 function handleKey(event) {
   if (event.key === 'Escape') { event.stopPropagation(); close(); return }
   if (event.key !== 'Tab') return

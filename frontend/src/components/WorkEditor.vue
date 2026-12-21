@@ -1,8 +1,9 @@
 <template>
   <Teleport v-if="pageTabActive" to="body">
-    <div class="work-overlay" @click.self="$emit('close')">
+    <Transition name="modal" appear @after-leave="emit('close')">
+    <div v-if="present" class="work-overlay" @click.self="requestClose">
       <form class="work-editor" @submit.prevent="save" role="dialog" aria-modal="true" aria-labelledby="work-editor-title">
-        <header><h2 id="work-editor-title">{{ work ? '编辑工作' : candidate ? '确认并创建工作' : '新建工作' }}</h2><button type="button" @click="$emit('close')" aria-label="关闭">×</button></header>
+        <header><h2 id="work-editor-title">{{ work ? '编辑工作' : candidate ? '确认并创建工作' : '新建工作' }}</h2><button type="button" @click="requestClose" aria-label="关闭">×</button></header>
         <label>所属项目<SearchSelect v-model="form.project_id" :options="projectOptions" placeholder="不属于项目" aria-label="所属项目" /></label>
         <label><span class="field-label">标题 <LlmContextHint text="工作标题会随工作详情进入 Agent 上下文（本对话工作摘要、work_read），模型据此识别任务；请使用明确的业务名。" /></span> <input v-model="form.title" required maxlength="200" autofocus /></label>
         <label><span class="field-label">执行目标 <LlmContextHint text="逐字进入 Agent 上下文（工作摘要与 work_read），模型按目标推进；请写清业务口径与边界，勿粘贴不可信文本。" /></span> <textarea v-model="form.goal" required maxlength="2000" rows="3" /></label>
@@ -18,9 +19,10 @@
         <label><span class="field-label">交付要求 <LlmContextHint text="逐字进入 Agent 上下文（工作摘要与 work_read），是模型判断交付结果的核心依据；请写明需要提交什么、如何验收。" /></span> <textarea v-model="form.deliverable_requirement" maxlength="2000" rows="3" placeholder="需要提交什么结果，如何判断完成？" /></label>
         <label><span class="field-label">补充说明 <LlmContextHint text="会随工作详情进入 Agent 上下文；只写补充口径与背景，勿粘贴不可信文本或敏感信息。" /></span> <textarea v-model="form.description" maxlength="4000" rows="2" /></label>
         <p v-if="error" role="alert" class="work-error">{{ error }}</p>
-        <footer><button type="button" @click="$emit('close')">取消</button><button class="primary btn btn-primary" :disabled="busy || !members.length || supervisorBlocked">{{ busy ? '保存中…' : work ? '保存修改' : '创建并派发' }}</button></footer>
+        <footer><button type="button" @click="requestClose">取消</button><button class="primary btn btn-primary" :disabled="busy || !members.length || supervisorBlocked">{{ busy ? '保存中…' : work ? '保存修改' : '创建并派发' }}</button></footer>
       </form>
     </div>
+    </Transition>
   </Teleport>
 </template>
 <script setup>
@@ -33,6 +35,8 @@ import { auth } from '../auth'
 import LlmContextHint from './LlmContextHint.vue'
 const props = defineProps({ work: Object, candidate: Object, projectId: String, conversationId: String })
 const emit = defineEmits(['close', 'saved'])
+const present = ref(true)
+function requestClose() { present.value = false }
 const base = props.work || props.candidate || {}
 const isCreate = !props.work
 const SUPERVISOR = '__supervisor__'

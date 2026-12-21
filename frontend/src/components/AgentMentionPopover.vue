@@ -1,5 +1,6 @@
 <template>
   <Teleport v-if="pageTabActive" to="body">
+    <Transition name="pop">
     <div v-if="visible" class="mention-popover" :style="popoverStyle" ref="popoverRef">
       <div class="mention-popover-header">
         <span class="mention-popover-title">邀请 Agent 协作</span>
@@ -33,6 +34,7 @@
         </div>
       </div>
     </div>
+    </Transition>
   </Teleport>
 </template>
 

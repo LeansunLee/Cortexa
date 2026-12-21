@@ -51,6 +51,8 @@ const routes = [
     meta: { permission: 'data.manage' },
     component: () => import('../views/DataSources.vue')
   },
+  { path: '/plugins', component: () => import('../views/Plugins.vue') },
+  { path: '/plugins/:slug', component: () => import('../views/Plugins.vue') },
   {
     path: '/tools',
     name: 'Tools',

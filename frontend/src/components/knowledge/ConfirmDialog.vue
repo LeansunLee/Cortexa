@@ -1,16 +1,18 @@
 <template>
   <Teleport v-if="pageTabActive" to="body">
-    <div class="confirm-backdrop" @click.self="!busy && $emit('cancel')" @keydown.esc.stop="!busy && $emit('cancel')" @keydown.tab="trapFocus">
+    <Transition name="modal" appear @after-leave="emit('cancel')">
+    <div v-if="present" class="confirm-backdrop" @click.self="requestClose" @keydown.esc.stop="requestClose" @keydown.tab="trapFocus">
       <section ref="dialog" role="alertdialog" aria-modal="true" aria-labelledby="confirm-title" class="confirm-dialog">
         <div class="danger-icon"><Trash2 :size="24" /></div>
         <h3 id="confirm-title">{{ title }}</h3>
         <p>{{ message }}</p>
         <div class="confirm-actions">
-          <button ref="cancelButton" :disabled="busy" @click="$emit('cancel')">取消</button>
+          <button ref="cancelButton" :disabled="busy" @click="requestClose">取消</button>
           <button class="danger" :disabled="busy" @click="$emit('confirm')">{{ busy ? '删除中…' : '确认删除' }}</button>
         </div>
       </section>
     </div>
+    </Transition>
   </Teleport>
 </template>
 <script setup>
@@ -19,8 +21,10 @@ const pageTabActive = injectPageTab('pageTabActive', true)
 
 import { ref, onMounted, onBeforeUnmount } from 'vue'
 import { Trash2 } from 'lucide-vue-next'
-defineProps({ title: String, message: String, busy: Boolean })
-defineEmits(['confirm', 'cancel'])
+const props = defineProps({ title: String, message: String, busy: Boolean })
+const emit = defineEmits(['confirm', 'cancel'])
+const present = ref(true)
+function requestClose() { if (!props.busy) present.value = false }
 const dialog = ref(null)
 const cancelButton = ref(null)
 let previousFocus

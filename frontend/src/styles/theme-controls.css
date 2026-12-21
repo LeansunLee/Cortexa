@@ -362,7 +362,9 @@
   content: none;
 }
 
-/* Liquid glass keeps the backdrop legible; only a two-pixel rim bends and lights it. */
+/* Liquid glass melts the backdrop into a saturated bokeh so dialog content stays
+   readable without raising opacity; the two-pixel rim carries the lens identity.
+   Frosted stays a milky low-blur haze, so the two finishes remain distinct. */
 :root[data-color-theme=glass][data-glass-finish=clear] body :is(.modal, .dialog, .create-dialog, .push-dialog, .validity-dialog, .work-editor, .org-dialog, .confirm-dialog, .summary-dialog, .textdoc-dialog, .document-preview, .modal-box, .source-modal-box, .preview-modal, .resource-editor) {
   position: relative;
   background-color: color-mix(in srgb, var(--surface) 4%, transparent) !important;
@@ -372,8 +374,8 @@
     inset 0 1px 0 rgba(255,255,255,calc(var(--glass-edge-alpha) * 1.35)),
     inset 1px 0 0 rgba(255,255,255,calc(var(--glass-edge-alpha) * .45)),
     0 20px 54px rgba(15,23,42,.20) !important;
-  backdrop-filter: blur(2px) saturate(160%) contrast(105%) !important;
-  -webkit-backdrop-filter: blur(2px) saturate(160%) contrast(105%) !important;
+  backdrop-filter: blur(22px) saturate(170%) contrast(104%) !important;
+  -webkit-backdrop-filter: blur(22px) saturate(170%) contrast(104%) !important;
 }
 :root[data-theme=dark][data-color-theme=glass][data-glass-finish=clear] body :is(.modal, .dialog, .create-dialog, .push-dialog, .validity-dialog, .work-editor, .org-dialog, .confirm-dialog, .summary-dialog, .textdoc-dialog, .document-preview, .modal-box, .source-modal-box, .preview-modal, .resource-editor) {
   box-shadow:

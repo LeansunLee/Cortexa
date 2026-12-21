@@ -1,6 +1,6 @@
 <template>
   <Teleport to="body">
-    <dialog ref="dialog" class="agent-knowledge-dialog" aria-labelledby="agent-knowledge-title" @cancel.prevent="close" @click="onBackdrop" @keydown.tab="trapFocus">
+    <dialog ref="dialog" class="agent-knowledge-dialog" :class="{ closing }" aria-labelledby="agent-knowledge-title" @cancel.prevent="close" @click="onBackdrop" @keydown.tab="trapFocus">
       <form @submit.prevent="create">
         <header><h2 id="agent-knowledge-title">创建独立知识库</h2><button type="button" class="btn btn-ghost close-button" aria-label="关闭" :disabled="saving" @click="close"><X :size="18" /></button></header>
         <p class="dialog-description">{{ management ? '创建后可添加文件夹和文档，绑定需保存并发布后生效。' : '创建后自动供当前 Agent 使用，可继续添加文件夹和文档。' }}</p>
@@ -29,7 +29,12 @@ watch([dialog, () => !!(pageTabActive?.value ?? pageTabActive)], ([element, acti
   if (active && !element.open) element.showModal()
   if (!active && element.open) element.close()
 }, { flush: 'post' })
-function close() { if (!saving.value) emit('close') }
+const closing = ref(false)
+function close() {
+  if (saving.value || closing.value) return
+  closing.value = true
+  setTimeout(() => emit('close'), 140)
+}
 function trapFocus(event) {
   const controls = [...dialog.value.querySelectorAll('button:not(:disabled), input:not(:disabled)')]
   if (!controls.length) { event.preventDefault(); return }
@@ -64,6 +69,14 @@ onBeforeUnmount(() => {
 <style scoped>
 .agent-knowledge-dialog { position: fixed; inset: 0; margin: auto; width: min(460px, calc(100vw - 32px)); max-height: calc(100dvh - 32px); overflow-y: auto; padding: 24px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); color: var(--text); box-shadow: var(--shadow-md); }
 .agent-knowledge-dialog::backdrop { background: var(--overlay); }
+.agent-knowledge-dialog[open] { animation: dialog-in var(--motion-base, 220ms) var(--ease-out, ease-out); }
+.agent-knowledge-dialog[open]::backdrop { animation: overlay-in var(--motion-base, 220ms) var(--ease-out, ease-out); }
+.agent-knowledge-dialog.closing { animation: dialog-out var(--motion-fast, 140ms) ease-in both; }
+.agent-knowledge-dialog.closing::backdrop { animation: overlay-out var(--motion-fast, 140ms) ease-in both; }
+@media (prefers-reduced-motion: reduce) {
+  .agent-knowledge-dialog[open], .agent-knowledge-dialog[open]::backdrop,
+  .agent-knowledge-dialog.closing, .agent-knowledge-dialog.closing::backdrop { animation: none; }
+}
 header, footer { display: flex; align-items: center; gap: 12px; }header { justify-content: space-between; }h2 { margin: 0; font-size: 18px; line-height: 26px; }
 .close-button { padding: 6px; flex: 0 0 auto; }.dialog-description { margin: 12px 0 20px; font-size: 13px; line-height: 22px; color: var(--text2); }
 label { display: block; margin-bottom: 8px; font-size: 13px; font-weight: 600; }.desc-label { margin-top: 16px; }input, textarea { line-height: 20px; }footer { justify-content: flex-end; margin-top: 24px; }.btn { white-space: nowrap; line-height: 20px; }

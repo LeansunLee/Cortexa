@@ -30,6 +30,7 @@
     </div>
 
     <!-- Create / Edit modal -->
+    <Transition name="modal">
     <div v-if="showEditor" class="modal-overlay" @click.self="showEditor = false">
       <div class="modal modal-wide">
         <div class="modal-heading">
@@ -57,8 +58,10 @@
         </div>
       </div>
     </div>
+    </Transition>
 
     <!-- Bind modal -->
+    <Transition name="modal">
     <div v-if="binding" class="modal-overlay" @click.self="binding = null">
       <div class="modal">
         <div class="modal-heading">
@@ -78,6 +81,7 @@
         </div>
       </div>
     </div>
+    </Transition>
   </div>
 </template>
 

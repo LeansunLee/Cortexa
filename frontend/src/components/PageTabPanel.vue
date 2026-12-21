@@ -1,7 +1,9 @@
 <template>
-  <div v-show="active" class="page-content" role="tabpanel" :aria-labelledby="labelId" :id="panelId" :inert="!active">
-    <router-view :route="location" />
-  </div>
+  <Transition name="fade-rise" appear>
+    <div v-show="active" class="page-content" role="tabpanel" :aria-labelledby="labelId" :id="panelId" :inert="!active">
+      <router-view :route="location" />
+    </div>
+  </Transition>
 </template>
 
 <script setup>

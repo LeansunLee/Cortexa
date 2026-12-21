@@ -1,6 +1,7 @@
 <template>
   <Teleport v-if="pageTabActive" to="body">
-    <div class="push-overlay" @click.self="!busy && $emit('close')" @keydown.esc.stop="!busy && $emit('close')" @keydown.tab="trapFocus">
+    <Transition name="modal" appear @after-leave="emit('close')">
+    <div v-if="present" class="push-overlay" @click.self="requestClose" @keydown.esc.stop="requestClose" @keydown.tab="trapFocus">
       <section ref="dialog" class="push-dialog" role="dialog" aria-modal="true" aria-labelledby="push-title">
         <h3 id="push-title">推送到空间知识库</h3>
         <p>将「{{ doc.name }}」复制到当前工作空间的公共库，独立库中的原文档会保留。公共库中的资料可供同空间 Agent 使用。</p>
@@ -14,9 +15,10 @@
           </label>
         </div>
         <div v-if="pushError" class="error">{{ pushError }}</div>
-        <div class="push-actions"><button ref="cancelButton" :disabled="busy" @click="$emit('close')">取消</button><button class="primary" :disabled="busy || loading || !targetId" @click="push">{{ busy ? '推送中…' : '确认推送' }}</button></div>
+        <div class="push-actions"><button ref="cancelButton" :disabled="busy" @click="requestClose">取消</button><button class="primary" :disabled="busy || loading || !targetId" @click="push">{{ busy ? '推送中…' : '确认推送' }}</button></div>
       </section>
     </div>
+    </Transition>
   </Teleport>
 </template>
 <script setup>
@@ -27,6 +29,8 @@ import { ref, onMounted, onBeforeUnmount } from 'vue'
 import { knowledgeApi } from '../../api'
 const props = defineProps({ kb: Object, doc: Object })
 const emit = defineEmits(['close', 'pushed'])
+const present = ref(true)
+function requestClose() { if (!busy.value) present.value = false }
 const targets = ref([]), targetId = ref(''), loading = ref(true), loadError = ref(''), pushError = ref(''), busy = ref(false), dialog = ref(null), cancelButton = ref(null)
 let previousFocus, active = true
 async function loadTargets() {

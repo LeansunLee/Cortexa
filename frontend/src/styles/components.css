@@ -285,6 +285,39 @@
   border-top: 1px solid var(--border);
 }
 
+/* -- Motion -- */
+/* Overlay fades via background-color, not opacity: an animated opacity ancestor
+   creates a backdrop root and breaks backdrop-filter on glass dialogs. */
+.modal-enter-active { animation: overlay-in var(--motion-base, 220ms) var(--ease-out, ease-out); }
+.modal-enter-active > * { animation: dialog-in var(--motion-base, 220ms) var(--ease-out, ease-out); }
+.modal-leave-active { animation: overlay-out var(--motion-fast, 140ms) ease-in both; pointer-events: none; }
+.modal-leave-active > * { animation: dialog-out var(--motion-fast, 140ms) ease-in both; }
+@keyframes overlay-in { from { background-color: transparent; } }
+@keyframes overlay-out { to { background-color: transparent; } }
+@keyframes dialog-in { from { opacity: 0; transform: translateY(14px) scale(.97); } }
+@keyframes dialog-out { to { opacity: 0; transform: translateY(8px) scale(.98); } }
+
+/* Enter-only soft reveal for v-show content (page tabs, settings sections). */
+.fade-rise-enter-active { animation: fade-rise-in var(--motion-base, 220ms) var(--ease-out, ease-out); }
+.fade-rise-leave-active { display: none; }
+@keyframes fade-rise-in { from { opacity: 0; transform: translateY(6px); } }
+
+.tab-swap-enter-active { animation: fade-rise-in 180ms var(--ease-out, ease-out); }
+.tab-swap-leave-active { animation: tab-swap-out var(--motion-fast, 140ms) ease-in both; }
+@keyframes tab-swap-out { to { opacity: 0; } }
+
+/* Dropdown menus and popovers. */
+.pop-enter-active { animation: pop-in var(--motion-fast, 140ms) var(--ease-out, ease-out); }
+.pop-leave-active { animation: pop-out 100ms ease-in both; pointer-events: none; }
+@keyframes pop-in { from { opacity: 0; transform: translateY(-4px) scale(.97); } }
+@keyframes pop-out { to { opacity: 0; transform: translateY(-2px) scale(.98); } }
+
+@media (prefers-reduced-motion: reduce) {
+  .modal-enter-active, .modal-leave-active, .modal-enter-active > *, .modal-leave-active > *,
+  .fade-rise-enter-active, .tab-swap-enter-active, .tab-swap-leave-active,
+  .pop-enter-active, .pop-leave-active { animation: none; }
+}
+
 /* Layer gradients over solid fallbacks, including page-scoped button styles. */
 :root .btn.btn-primary {
   background-color: var(--theme-button-background, var(--primary));

@@ -8,6 +8,7 @@
     </div>
 
     <!-- ===== 数据源 ===== -->
+    <Transition name="fade-rise">
     <div v-if="activeTab === 'sources'" class="tab-content">
       <div class="section-header">
         <h3>数据源</h3>
@@ -35,6 +36,7 @@
       </div>
 
       <!-- Create Source Modal -->
+      <Transition name="modal">
       <div v-if="showCreateSource" class="modal-overlay" @click.self="showCreateSource = false">
         <div class="modal">
           <h3>新建数据源</h3>
@@ -74,8 +76,10 @@
           </div>
         </div>
       </div>
+      </Transition>
 
       <!-- Edit Source Modal -->
+      <Transition name="modal">
       <div v-if="editingSource" class="modal-overlay" @click.self="editingSource = null">
         <div class="modal">
           <h3>编辑数据源</h3>
@@ -128,8 +132,10 @@
           </div>
         </div>
       </div>
+      </Transition>
 
       <!-- Schema Viewer Modal -->
+      <Transition name="modal">
       <div v-if="showSchemaViewer" class="modal-overlay" @click.self="showSchemaViewer = false">
         <div class="modal modal-wide">
           <h3>Schema — {{ schemaViewerName }}</h3>
@@ -154,9 +160,12 @@
           </div>
         </div>
       </div>
+      </Transition>
     </div>
+    </Transition>
 
     <!-- ===== 凭证 ===== -->
+    <Transition name="fade-rise">
     <div v-if="activeTab === 'credentials'" class="tab-content">
       <div class="section-header">
         <h3>凭证管理</h3>
@@ -176,6 +185,7 @@
         </div>
       </div>
 
+      <Transition name="modal">
       <div v-if="showCreateCred" class="modal-overlay" @click.self="showCreateCred = false">
         <div class="modal">
           <h3>新建凭证</h3>
@@ -217,9 +227,12 @@
           </div>
         </div>
       </div>
+      </Transition>
     </div>
+    </Transition>
 
       <!-- Edit Credential Modal -->
+      <Transition name="modal">
       <div v-if="editingCred" class="modal-overlay" @click.self="editingCred = null">
         <div class="modal">
           <h3>编辑凭证</h3>
@@ -261,9 +274,10 @@
           </div>
         </div>
       </div>
+      </Transition>
 
     <!-- ===== 数据能力 ===== -->
-    <!-- ===== 数据能力 ===== -->
+    <Transition name="fade-rise">
     <div v-if="activeTab === 'capabilities'" class="tab-content">
       <div class="section-header">
         <h3>数据能力</h3>
@@ -294,6 +308,7 @@
         </div>
       </div>
 
+      <Transition name="modal">
       <div v-if="showCreateCap" class="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="create-capability-title">
         <div class="modal modal-wide">
           <div class="modal-heading">
@@ -353,9 +368,12 @@
           </div>
         </div>
       </div>
+      </Transition>
     </div>
+    </Transition>
 
       <!-- Edit Capability Modal -->
+      <Transition name="modal">
       <div v-if="editingCap" class="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="edit-capability-title">
         <div class="modal modal-wide">
           <div class="modal-heading">
@@ -415,8 +433,10 @@
           </div>
         </div>
       </div>
+      </Transition>
 
     <!-- ===== 查询日志 ===== -->
+    <Transition name="fade-rise">
     <div v-if="activeTab === 'queries'" class="tab-content">
       <div class="section-header">
         <h3>查询审计日志</h3>
@@ -438,6 +458,7 @@
         <div v-if="q.error_message" class="error-msg">{{ q.error_message }}</div>
       </div>
     </div>
+    </Transition>
 
 
   </div>
@@ -777,7 +798,7 @@ onMounted(() => { loadSources(); loadCredentials(); loadCapabilities(); loadQuer
 .page-header h1 { margin: 0; font-size: 24px; }
 .subtitle { color: var(--text2); margin: 4px 0 0; font-size: 14px; }
 .data-tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--border); margin-bottom: 20px; }
-.data-tab-button { padding: 10px 18px; border: none; background: transparent; cursor: pointer; font-size: 14px; color: var(--text2); border-bottom: 2px solid transparent; }
+.data-tab-button { padding: 10px 18px; border: none; background: transparent; cursor: pointer; font-size: 14px; color: var(--text2); border-bottom: 2px solid transparent; transition: color var(--motion-fast, 140ms) ease, border-color var(--motion-fast, 140ms) ease; }
 .data-tab-button.active { color: var(--primary); border-bottom-color: var(--primary); font-weight: 500; }
 .section-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 16px; }
 .section-header h3 { margin: 0; }

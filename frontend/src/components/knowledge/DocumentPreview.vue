@@ -1,14 +1,15 @@
 <template>
   <TextDocumentEditorDialog v-if="editMode" v-model="draft" :name="info?.name || name" :markdown="isMarkdown" :saving="saving" :error="editError" @close="cancelEdit" @save="saveEdit" />
   <Teleport v-if="pageTabActive && !editMode" to="body">
-    <div class="preview-overlay" @click.self="$emit('close')" @keydown="handleKey">
+    <Transition name="modal" appear @after-leave="emit('close')">
+    <div v-if="present" class="preview-overlay" @click.self="requestClose" @keydown="handleKey">
       <section ref="dialog" class="document-preview" role="dialog" aria-modal="true" aria-labelledby="document-preview-title" tabindex="-1">
         <header>
           <div class="preview-file-icon"><FileText :size="23" /></div>
           <div class="heading"><h3 id="document-preview-title">{{ info?.name || name || '文档预览' }}</h3><span>{{ info ? `${kindLabel} · ${formatSize(info.size)}` : '正在读取文档信息…' }}</span></div>
           <button v-if="info?.download_available" class="download" :disabled="downloading" @click="download"><Download :size="16" />{{ downloading ? '下载中…' : '下载原文件' }}</button>
           <button v-if="info?.kind === 'text' && !readonly && !editMode" class="edit-button" aria-label="编辑" @click="startEdit"><Pencil :size="16" />编辑</button>
-          <button class="icon-button" aria-label="关闭预览" @click="$emit('close')"><X :size="20" /></button>
+          <button class="icon-button" aria-label="关闭预览" @click="requestClose"><X :size="20" /></button>
         </header>
         <div v-if="info?.status === 'ready' && !editMode" class="preview-toolbar">
           <div class="page-controls"><button aria-label="上一页" :disabled="page <= 1" @click="go(page - 1)"><ChevronLeft :size="17" /></button><span>第 <input v-model="pageInput" type="number" min="1" :max="info.page_count" aria-label="跳转页码" @change="go(Number(pageInput))" @keydown.enter="go(Number(pageInput))" /> / {{ info.page_count }} {{ info.kind === 'text' ? '段' : '页' }}</span><button aria-label="下一页" :disabled="page >= info.page_count" @click="go(page + 1)"><ChevronRight :size="17" /></button></div>
@@ -32,6 +33,7 @@
         <footer><span>支持 PDF · Word / Excel / PowerPoint · 图片 · 文本</span><span>← → 翻页 · Esc 关闭</span></footer>
       </section>
     </div>
+    </Transition>
   </Teleport>
 </template>
 <script setup>
@@ -45,6 +47,8 @@ import TextDocumentEditorDialog from './TextDocumentEditorDialog.vue'
 import { knowledgeApi } from '../../api'
 const props = defineProps({ kbId: String, docId: String, name: String, readonly: Boolean })
 const emit = defineEmits(['close'])
+const present = ref(true)
+function requestClose() { present.value = false }
 const info = ref(null), loading = ref(true), error = ref(''), page = ref(1), pageInput = ref(1), zoom = ref(100)
 const pageLoading = ref(false), pageError = ref(''), pageUrl = ref(''), pageText = ref(''), downloading = ref(false), downloadError = ref('')
 const editMode = ref(false), draft = ref(''), saving = ref(false), editError = ref('')
@@ -138,7 +142,7 @@ async function download() {
   finally { downloading.value = false }
 }
 function handleKey(event) {
-  if (event.key === 'Escape') { event.stopPropagation(); emit('close') }
+  if (event.key === 'Escape') { event.stopPropagation(); requestClose() }
   if (event.key === 'Tab') {
     const focusable = [...dialog.value.querySelectorAll('button:not(:disabled), input')]
     const index = focusable.indexOf(document.activeElement)
