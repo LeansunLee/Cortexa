@@ -1,7 +1,12 @@
 export function restoreRejectedSend(session, attempt) {
   session.messages = session.messages.filter(message => message._attemptId !== attempt.id)
-  session.input = attempt.text
-  session.collaborationDrafts = JSON.parse(JSON.stringify(attempt.drafts))
+  // The user may have typed new content while the request was in flight;
+  // keep it instead of overwriting (the rejected text goes first).
+  const typed = (session.input || '').trim()
+  session.input = typed && typed !== attempt.text ? `${attempt.text}\n${session.input}` : attempt.text
+  if (!session.collaborationDrafts?.length) {
+    session.collaborationDrafts = JSON.parse(JSON.stringify(attempt.drafts))
+  }
 }
 
 export function filterAvailableConversations(rows, removed) {

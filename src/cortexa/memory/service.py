@@ -182,7 +182,7 @@ def format_memories_for_prompt(memories):
 # ── Conversation Summary ─────────────────────────────────────────────
 
 SUMMARY_PROMPT = """请将以下对话压缩为一段简洁的摘要（不超过200字），保留关键信息、决策和结论。
-
+{previous}
 对话内容：
 {messages}
 
@@ -193,25 +193,83 @@ SUMMARY_PROMPT = """请将以下对话压缩为一段简洁的摘要（不超过
 async def summarize_conversation(
     messages: list[dict],
     model_name: str,
+    previous_summary: str = "",
 ) -> str:
-    """对对话历史做摘要，用于替代固定20条限制。"""
+    """对调用方已裁剪好的早期消息做摘要；previous_summary 用于增量合并。
+
+    调用方负责保留最近几条原文（不再在此二次裁剪——曾因此静默丢失 4 条消息）。
+    """
     from cortexa.config.llm_providers import create_llm
 
-    if len(messages) <= 4:
+    if not messages or (len(messages) <= 4 and not previous_summary):
         # 太短不需要摘要
         return ""
 
-    # Take messages beyond the most recent 4 (keep recent raw)
-    older = messages[:-4]
-    conv_text = "\n".join(f"{'用户' if m['role'] == 'user' else 'Agent'}: {m['content'][:300]}" for m in older)
+    conv_text = "\n".join(f"{'用户' if m['role'] == 'user' else 'Agent'}: {m['content'][:300]}" for m in messages)
+    previous = (
+        f"\n此前对话的已有摘要（请与新内容合并为一份完整摘要，不要丢弃其中的关键信息）：\n{previous_summary}\n"
+        if previous_summary else ""
+    )
 
     try:
         model = create_llm(model_name)
-        print(f"[CONTEXT] Calling LLM for summary, model={model_name}, text_len={len(conv_text)}", flush=True)
-        response = await model.ainvoke([{"role": "user", "content": SUMMARY_PROMPT.format(messages=conv_text)}])
-        summary = response.content.strip()
+        print(f"[CONTEXT] Calling LLM for summary, model={model_name}, text_len={len(conv_text)}, incremental={bool(previous_summary)}", flush=True)
+        response = await model.ainvoke([{"role": "user", "content": SUMMARY_PROMPT.format(previous=previous, messages=conv_text)}])
+        content = response.content
+        if isinstance(content, list):
+            content = "".join(
+                block if isinstance(block, str) else block.get("text", "")
+                for block in content
+                if isinstance(block, str) or isinstance(block, dict)
+            )
+        summary = (content or "").strip()
         print(f"[CONTEXT] Summary result (first 100 chars): {summary[:100]}", flush=True)
         return summary
     except Exception as e:
         print(f"[CONTEXT] Summarization failed: {type(e).__name__}: {e}", flush=True)
         return ""
+
+
+async def cached_conversation_summary(conv_id, older_msgs: list[dict], model_name: str) -> str:
+    """增量缓存的早期对话摘要：命中已覆盖前缀时只摘要新增消息，避免每轮一次 LLM 调用。
+
+    older_msgs 需带 id/role/content。缓存写在对话 metadata_json.context_summary，
+    用行锁合并，避免覆盖并发写入的 pending_question 等字段。
+    """
+    from cortexa.db.engine import async_session_factory
+    from cortexa.db.models import Conversation
+
+    if not older_msgs:
+        return ""
+    async with async_session_factory() as db:
+        conv = await db.get(Conversation, conv_id)
+        cache = (conv.metadata_json or {}).get("context_summary") if conv is not None else None
+        if conv is None:
+            return ""
+
+    previous = ""
+    new_msgs = older_msgs
+    if isinstance(cache, dict) and cache.get("covered_upto") and cache.get("summary"):
+        ids = [m.get("id") for m in older_msgs]
+        if cache["covered_upto"] in ids:
+            index = ids.index(cache["covered_upto"])
+            if index == len(ids) - 1:
+                return cache["summary"]
+            previous = cache["summary"]
+            new_msgs = older_msgs[index + 1:]
+
+    summary = await summarize_conversation(new_msgs, model_name, previous_summary=previous)
+    if not summary:
+        # 摘要失败时回退原文上下文；不写入残缺缓存。
+        return ""
+    async with async_session_factory() as db:
+        conv = await db.scalar(
+            select(Conversation).where(Conversation.id == conv_id).with_for_update()
+        )
+        if conv is not None:
+            conv.metadata_json = {
+                **(conv.metadata_json or {}),
+                "context_summary": {"covered_upto": older_msgs[-1]["id"], "summary": summary},
+            }
+            await db.commit()
+    return summary

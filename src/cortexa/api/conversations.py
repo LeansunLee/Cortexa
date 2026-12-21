@@ -153,7 +153,8 @@ async def upload_chat_file(
     ext = Path(file.filename or "file").suffix or ".bin"
     safe_name = f"{uuid.uuid4().hex}{ext}"
     file_path = UPLOAD_DIR / safe_name
-    file_path.write_bytes(content_bytes)
+    # Up to 20MB: keep the synchronous disk write off the event loop.
+    await asyncio.to_thread(file_path.write_bytes, content_bytes)
     from cortexa.security.access import current_actor
     from cortexa.security.models import ProtectedUpload
     actor = current_actor.get()
@@ -187,19 +188,19 @@ async def list_conversations(
     result = await db.execute(query)
     convs = list(result.scalars().all())
 
-    # Enrich with agent info
+    # Enrich with agent info in one batched query instead of one lookup per row.
+    agent_ids = {conv.agent_id for conv in convs if conv.agent_id}
+    agents_by_id = {}
+    if agent_ids:
+        agent_rows = await db.execute(select(Agent).where(Agent.id.in_(agent_ids)))
+        agents_by_id = {agent.id: agent for agent in agent_rows.scalars()}
     enriched = []
     for conv in convs:
-        agent_name = None
-        agent_avatar = None
-        if conv.agent_id:
-            agent = await db.get(Agent, conv.agent_id)
-            if agent:
-                agent_name = agent.name
-                agent_avatar = agent.avatar
+        agent = agents_by_id.get(conv.agent_id)
         enriched.append(ConversationListOut(
             id=conv.id, workspace_id=conv.workspace_id, agent_id=conv.agent_id,
-            agent_name=agent_name, agent_avatar=agent_avatar,
+            agent_name=agent.name if agent else None,
+            agent_avatar=agent.avatar if agent else None,
             title=conv.title, status=conv.status,
             created_at=conv.created_at, updated_at=conv.updated_at,
         ))
@@ -346,13 +347,15 @@ async def create_message(
                 if referenced_works_context:
                     references.append(reference_message("本轮引用工作（用户指定）", referenced_works_context))
                     sources.extend(referenced_works_refs)
-                # Get conversation history
+                # Get conversation history (bounded like the streaming path; an
+                # unbounded select grew the prompt without limit on long chats).
                 history_result = await db.execute(
                     select(ConversationMessage)
                     .where(ConversationMessage.conversation_id == conv_id)
-                    .order_by(ConversationMessage.created_at)
+                    .order_by(ConversationMessage.created_at.desc())
+                    .limit(50)
                 )
-                messages = list(history_result.scalars().all())
+                messages = limited_history(reversed(list(history_result.scalars().all())))
 
                 # Prepare messages for LLM
                 # Inject collaboration results into system prompt
@@ -577,10 +580,14 @@ async def _load_agent_capabilities(agent_id: uuid.UUID, db: AsyncSession, query:
         .where(DataCapability.status == "active")
     )
     caps = list(result.scalars().all())
-    enriched = []
-    for cap in caps:
-        ds = await db.get(DataSource, cap.data_source_id)
-        enriched.append({"capability": cap, "data_source": ds})
+    # Batch the data-source lookup; one db.get per capability was an N+1 on
+    # every chat turn.
+    source_ids = {cap.data_source_id for cap in caps if cap.data_source_id}
+    sources_by_id = {}
+    if source_ids:
+        source_rows = await db.execute(select(DataSource).where(DataSource.id.in_(source_ids)))
+        sources_by_id = {ds.id: ds for ds in source_rows.scalars()}
+    enriched = [{"capability": cap, "data_source": sources_by_id.get(cap.data_source_id)} for cap in caps]
     return select_capabilities(enriched, query)
 
 
@@ -1069,31 +1076,29 @@ async def regenerate_message(
     if not conv.agent_id:
         raise HTTPException(status_code=400, detail="No agent assigned")
 
-    # Get last two messages (user + assistant)
-    result = await db.execute(
+    # Find the last user message and the trailing assistant reply (if any).
+    # Taking a blind "last two" window could delete the previous turn's answer
+    # when the newest message was a user turn whose reply failed.
+    last_user = (await db.execute(
         select(ConversationMessage)
-        .where(ConversationMessage.conversation_id == conv_id)
+        .where(ConversationMessage.conversation_id == conv_id, ConversationMessage.role == "user")
         .order_by(ConversationMessage.created_at.desc())
-        .limit(2)
-    )
-    msgs = list(result.scalars().all())
-
-    # Delete the last assistant message
-    for msg in msgs:
-        if msg.role == "assistant":
-            from cortexa.memory.lifecycle import source_deleted
-            await source_deleted(db,"conversation",conv_id,message_id=msg.id)
-            await db.delete(msg)
-
-    # Find the last user message content
-    last_user_content = ""
-    for msg in msgs:
-        if msg.role == "user":
-            last_user_content = msg.content
-            break
-
-    if not last_user_content:
+        .limit(1)
+    )).scalar_one_or_none()
+    if last_user is None:
         raise HTTPException(status_code=400, detail="No user message to regenerate from")
+    last_assistant = (await db.execute(
+        select(ConversationMessage)
+        .where(ConversationMessage.conversation_id == conv_id, ConversationMessage.role == "assistant")
+        .order_by(ConversationMessage.created_at.desc())
+        .limit(1)
+    )).scalar_one_or_none()
+    if last_assistant is not None and last_assistant.created_at >= last_user.created_at:
+        from cortexa.memory.lifecycle import source_deleted
+        await source_deleted(db, "conversation", conv_id, message_id=last_assistant.id)
+        await db.delete(last_assistant)
+    msgs = [last_user]
+    last_user_content = last_user.content
 
     agent = await db.get(Agent, conv.agent_id)
     if not agent:
@@ -1227,8 +1232,18 @@ async def create_message_stream(
     if existing_hub and existing_hub.live():
         raise HTTPException(status_code=409, detail="该对话已有回复正在生成，请先停止或稍候")
 
-    from cortexa.conversation.questions import require_no_pending
-    await require_no_pending(conv_id)
+    # Register the hub synchronously right after the check: an await between
+    # check and registration let two concurrent sends both start a producer.
+    hub = _StreamHub()
+    hub.reserved = True
+    _LIVE_STREAMS[conv_id] = hub
+    try:
+        from cortexa.conversation.questions import require_no_pending
+        await require_no_pending(conv_id)
+    except Exception:
+        if _LIVE_STREAMS.get(conv_id) is hub:
+            _LIVE_STREAMS.pop(conv_id, None)
+        raise
     process_steps = []
     debug_enabled = _conversation_debug_enabled()
     goal_shadow_enabled = shadow_enabled(_CONFIG_PATH)
@@ -1620,6 +1635,7 @@ async def create_message_stream(
 
                         # Execute handoff
                         target_started = False
+                        result = None
                         async with aclosing(stream_handoff(
                             source_agent=agent,
                             target_agent=target_agent,
@@ -1645,6 +1661,10 @@ async def create_message_stream(
                                     yield f"data: {json.dumps({'type': 'token', 'content': event['token']})}\n\n"
                                 else:
                                     result = event["result"]
+                        if result is None:
+                            # A handoff that ended without a result event must not
+                            # crash the turn (or reuse the previous mention's result).
+                            result = AgentHandoffResult(status="failed", summary="协作未返回结果", result="协作未返回结果")
                         if result.status != "success" and target_started:
                             notice = f"\n\n（{matched_name} 的协作未完成：{result.summary}）"
                             full_reply += notice
@@ -1884,11 +1904,12 @@ async def create_message_stream(
                 context_detail = ""
                 if len(history_msgs) > 6:
                     # Summarize older messages, keep recent 4 raw
-                    older_msgs = [{"role": m.role, "content": history_text(m.content)} for m in history_msgs[:-4]]
+                    older_msgs = [{"id": str(m.id), "role": m.role, "content": history_text(m.content)} for m in history_msgs[:-4]]
                     recent_raw = history_msgs[-4:]
                     try:
+                        from cortexa.memory.service import cached_conversation_summary
                         summary = await asyncio.wait_for(
-                            summarize_conversation(older_msgs, chat_model_name),
+                            cached_conversation_summary(conv_id, older_msgs, chat_model_name),
                             timeout=15
                         )
                         if summary:
@@ -1952,7 +1973,8 @@ async def create_message_stream(
 
                 if data_tools:
                     print(f"[TOOL] Binding {len(data_tools)} tools: {[t.name for t in data_tools]}", flush=True)
-                    print(f"[TOOL] Tool schemas: {[t.args_schema.model_json_schema() if t.args_schema else None for t in data_tools]}", flush=True)
+                    if debug_enabled:
+                        print(f"[TOOL] Tool schemas: {[t.args_schema.model_json_schema() if t.args_schema else None for t in data_tools]}", flush=True)
                     tool_invoked = False
                     try:
                         model_with_tools = model.bind_tools(data_tools)
@@ -1961,36 +1983,56 @@ async def create_message_stream(
                         business_satisfied = not required_business_names
                         grounding_nudged = False
                         response = None
-                        first_chunks = []
+                        buffered_tail = ""  # withheld until required business grounding is satisfied
                         if conv.agent_id:
                             from cortexa.runtime.prompt_requests import model_request, save_prompt
                             prompt_ref = save_prompt(conv_id, conv.agent_id, agent.name if agent else 'Agent', 'model',
                                                      model_request(llm_messages, data_tools))
                             yield await _status('runtime_start', message='主 Agent · 调用模型', prompts=[prompt_ref])
+                        # Stream the first pass live through the same markup guard as
+                        # later passes; buffering the whole response delayed the first
+                        # visible token until the model finished the entire turn.
+                        live = not required_business_names or business_satisfied
+                        guard = MarkupGuard()
                         async for token, completed in _stream_model_response(model_with_tools, llm_messages):
                             if token:
-                                first_chunks.append(token)
+                                safe = guard.feed(token)
+                                if safe:
+                                    if live:
+                                        full_reply += safe
+                                        token_count += 1
+                                        yield f"data: {json.dumps({'type': 'token', 'content': safe}, ensure_ascii=False)}\n\n"
+                                    else:
+                                        buffered_tail += safe
                             if completed is not None:
                                 usage.add(completed)
                                 response = completed
+                        tail = guard.flush()
+                        if tail:
+                            if live:
+                                full_reply += tail
+                                token_count += 1
+                                yield f"data: {json.dumps({'type': 'token', 'content': tail}, ensure_ascii=False)}\n\n"
+                            else:
+                                buffered_tail += tail
 
                         # Some models emit tool calls as plain-text markup; route
                         # them into the tool loop instead of leaking protocol text.
                         response = promote_text_tool_calls(response, data_tools)
-
-                        if not getattr(response, "tool_calls", None) and not (
-                            required_business_names and not business_satisfied
-                        ):
-                            emitted = strip_text_tool_markup("".join(first_chunks))
-                            if emitted:
-                                full_reply += emitted
+                        if guard.suppressed and not getattr(response, "tool_calls", None):
+                            leftover = strip_text_tool_markup(getattr(response, "content", "") or "")
+                            if not leftover:
+                                leftover = "工具调用格式异常，本轮未能继续；请重试或换一种问法。"
+                            if live:
+                                full_reply += leftover
                                 token_count += 1
-                                yield f"data: {json.dumps({'type': 'token', 'content': emitted}, ensure_ascii=False)}\n\n"
+                                yield f"data: {json.dumps({'type': 'token', 'content': leftover}, ensure_ascii=False)}\n\n"
+                            else:
+                                buffered_tail += leftover
 
                         max_iterations = 5
                         iteration = 0
                         tool_call_cache = {}  # (name, frozen_args) -> result
-                        buffered_tail = ""  # withheld until required business grounding is satisfied
                         while True:
                             calls = getattr(response, "tool_calls", None) or []
                             if not calls:
@@ -2277,7 +2319,7 @@ async def create_message_stream(
 
             except UserQuestionPause as pause:
                 await db.commit()
-                if pause.question['agent_id'] != str(agent.id):
+                if pause.question['agent_id'] != str(agent.id) and mention_result.has_mentions:
                     # Save original parent context and unstarted siblings. Child uses only its own snapshot.
                     from cortexa.runtime.loop import serialize_messages
                     parent_messages = [{'role':'system','content':system_prompt}, *references,
@@ -2323,12 +2365,28 @@ async def create_message_stream(
                     await db.rollback()
                 except Exception:
                     pass
+                # Tokens already streamed to the user must survive a refresh even
+                # when the turn dies mid-generation; persist them as a partial reply.
+                if full_reply and not reply_saved:
+                    try:
+                        async with async_session_factory() as save_db:
+                            if await save_db.get(Conversation, conv_id) is not None:
+                                save_db.add(ConversationMessage(
+                                    conversation_id=conv_id,
+                                    role="assistant",
+                                    content=full_reply,
+                                    metadata_json={"partial": True, "error": str(e)[:180], "steps": process_steps,
+                                                     **({"debug_trace": debug_trace} if debug_trace else {})},
+                                ))
+                                await save_db.commit()
+                                reply_saved = True
+                    except Exception:
+                        print("[STREAM] Could not persist partial reply", flush=True)
                 error = e.detail if isinstance(e, HTTPException) else f"对话处理失败：{type(e).__name__}: {str(e)[:180]}"
                 yield f"data: {json.dumps({'type': 'error', 'error': error}, ensure_ascii=False)}\n\n"
 
-    hub = _StreamHub()
-    _LIVE_STREAMS[conv_id] = hub
     hub.task = asyncio.create_task(_run_stream_producer(hub, event_generator()), name=f"stream-{conv_id}")
+    hub.reserved = False
     return StreamingResponse(
         _stream_consumer(hub),
         media_type="text/event-stream",

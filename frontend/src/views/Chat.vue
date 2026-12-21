@@ -65,10 +65,12 @@
         </section>
       </div>
       <Teleport to="body">
+        <Transition name="pop">
         <div v-if="openConvMenuId" ref="conversationMenuRef" class="conv-action-menu" role="menu" :style="conversationMenuStyle" @click.stop>
           <button type="button" role="menuitem" @click="renameFromMenu"><Pencil :size="14" />重命名</button>
           <button type="button" role="menuitem" class="conv-action-danger" @click="deleteFromMenu"><Trash2 :size="14" />删除</button>
         </div>
+        </Transition>
       </Teleport>
     </div>
 
@@ -115,7 +117,8 @@
           </div>
         </div>
 
-        <div class="chat-messages" ref="messagesContainer" @scroll="handleMessageScroll">
+        <Transition name="fade-rise" mode="out-in">
+        <div class="chat-messages" :key="currentConvId" ref="messagesContainer" @scroll="handleMessageScroll">
           <!-- Welcome -->
           <div v-if="messages.length === 0" class="chat-welcome">
             <div class="welcome-avatar" v-if="currentConvAgent">
@@ -286,7 +289,7 @@
 
           <!-- Streaming -->
           <div v-if="streaming && streamContent" class="msg-row msg-row-assistant">
-            <div class="msg-col-assistant">              <div class="msg-content-assistant" v-html="formatMessage(streamContent)"></div>
+            <div class="msg-col-assistant">              <div class="msg-content-assistant" v-html="streamHtml"></div>
               <span class="stream-cursor"></span>
             </div>
           </div>
@@ -307,6 +310,7 @@
             </button>
           </div>
         </div>
+        </Transition>
 
         <button v-if="hasNewContent" class="new-content-button" @click="scrollToBottom(true)">有新内容 ↓</button>
 
@@ -581,8 +585,8 @@ const handleDebugConfigChanged = event => {
   if (!debugEnabled.value) showDebugPanel.value = false
 }
 
-// File upload state
-const pendingFiles = ref([])  // [{file, preview, uploading, progress, uploaded}]
+// File upload state — stored per session below (pendingFiles computed) so
+// attachments picked in conversation A never leak into conversation B.
 const isDragging = ref(false)
 const fileInput = ref(null)
 const chatInputRef = ref(null)
@@ -652,6 +656,10 @@ const input = computed({
   get: () => curSession.value?.input || '',
   set: (v) => { if (curSession.value) curSession.value.input = v }
 })
+const pendingFiles = computed({
+  get: () => curSession.value?.pendingFiles || [],
+  set: (v) => { if (curSession.value) curSession.value.pendingFiles = v }
+})
 
 
 const getConv = (convId) => conversations.value.find(c => c.id === convId)
@@ -669,7 +677,7 @@ const getOrCreateSession = (convId) => {
       goalEnabled: false, goalMode: false, goalLoaded: false, goal: null, goalCandidates: [], goalSelection: [], approvalBusy: false, pendingGoalRequest: null,
       projectRefs: [], lastProjectRefs: [], workRefs: [], lastWorkRefs: [], collaborationDrafts: [], lastDrafts: null, draftError: '',
       collaborationMode: 'EXPLICIT_ONLY', allowedCollaborationModes: ['EXPLICIT_ONLY'], modeSaving: false,
-      input: '', statusSteps: [], lastUserMessage: '',
+      input: '', pendingFiles: [], statusSteps: [], lastUserMessage: '',
       collabPending: [],  // in-progress collaborations
       collabResults: [],  // completed collaborations for current streaming message
       pendingQuestion: null, runtimeUsage: {},
@@ -830,12 +838,15 @@ const addPendingFiles = (files) => {
     }
     const isImage = file.type.startsWith('image/')
     const entry = { file, preview: null, uploading: false, uploaded: null, error: null }
+    pendingFiles.value.push(entry)
     if (isImage) {
+      // Assign through the reactive proxy (the raw pre-push object would not
+      // trigger a re-render when the thumbnail arrives).
+      const reactiveEntry = pendingFiles.value[pendingFiles.value.length - 1]
       const reader = new FileReader()
-      reader.onload = (e) => { entry.preview = e.target.result }
+      reader.onload = (e) => { reactiveEntry.preview = e.target.result }
       reader.readAsDataURL(file)
     }
-    pendingFiles.value.push(entry)
   }
 }
 
@@ -999,7 +1010,9 @@ const questionPoll = setInterval(async () => {
     await loadQuestion(convId, session)
     if (session.goal?.status === 'RUNNING') await refreshGoal(convId, session)
     if (!session.pendingQuestion || session.pendingQuestion.status !== 'answering') {
-      session.messages = (await conversationApi.messages(convId)).data
+      const { data } = await conversationApi.messages(convId)
+      // A new send may have started during the fetch; don't wipe its optimistic message.
+      if (!session.sending && !session.streaming) session.messages = data
       await refreshGoal(convId, session)
       scrollToBottom()
     }
@@ -1100,7 +1113,7 @@ const selectConversation = async (convId) => {
     if (!session.sending && !session.streaming) {
       try {
         const { data } = await conversationApi.messages(convId)
-        if (!removedConversations.has(convId)) session.messages = data
+        if (!removedConversations.has(convId) && !session.sending && !session.streaming) session.messages = data
         await loadGoalSession(convId, session)
       } catch (error) {
         session.streamError = '对话刷新失败，请重试：' + (error.response?.data?.detail || error.message)
@@ -1118,7 +1131,7 @@ const selectConversation = async (convId) => {
   activeTabId.value = convId
   try {
     const { data } = await conversationApi.messages(convId)
-    if (!removedConversations.has(convId)) session.messages = data
+    if (!removedConversations.has(convId) && !session.sending && !session.streaming) session.messages = data
     await loadGoalSession(convId, session)
     attachLiveStream(convId, session)
     scrollToBottom()
@@ -1228,7 +1241,17 @@ const selectSource = (idx) => { selectedSourceIdx.value = idx; loadMemorySource(
 
 const SOURCE_TYPE_LABELS = { web: '网页', knowledge_base: '知识库文档', data_source: '数据源', project: '项目', memory: '记忆', work: '工作' }
 const sourceTypeLabel = (t) => SOURCE_TYPE_LABELS[t] || '来源'
-const assistantHtml = (msg) => renderCitationMarkers(formatMessage(applyCitationMarkers(msg.content, msg.metadata_json?.sources)), msg.metadata_json?.sources)
+// Rendered history messages are immutable between turns; cache their HTML so a
+// streaming token in another message does not re-parse every historical reply.
+const assistantHtmlCache = new WeakMap()
+const assistantHtml = (msg) => {
+  const sources = msg.metadata_json?.sources
+  const cached = assistantHtmlCache.get(msg)
+  if (cached && cached.content === msg.content && cached.sources === sources) return cached.html
+  const html = renderCitationMarkers(formatMessage(applyCitationMarkers(msg.content, sources)), sources)
+  assistantHtmlCache.set(msg, { content: msg.content, sources, html })
+  return html
+}
 const citePreview = ref(null)
 const citePopPos = ref({})
 const onCiteMove = (e, msg) => {
@@ -1250,10 +1273,16 @@ const inlineSourceIdx = (msg) => {
     return new Set([...text.matchAll(/\u0001(\d+)\u0001/g)].map(m => Number(m[1])))
   } catch { return new Set() }
 }
+const listSourcesCache = new WeakMap()
 const listSources = (msg) => {
+  const sources = msg.metadata_json?.sources
+  const cached = listSourcesCache.get(msg)
+  if (cached && cached.content === msg.content && cached.sources === sources) return cached.rows
   const inline = inlineSourceIdx(msg)
-  return (msg.metadata_json?.sources || []).map((src, idx) => ({ src, idx }))
+  const rows = (sources || []).map((src, idx) => ({ src, idx }))
     .filter(({ src, idx }) => !(src.type === 'web' && src.url) || !inline.has(idx))
+  listSourcesCache.set(msg, { content: msg.content, sources, rows })
+  return rows
 }
 const toggleSources = (msg) => { msg._sourcesExpanded = !msg._sourcesExpanded }
 const sourceRowMeta = (src) => {
@@ -1284,9 +1313,14 @@ const readStreamFrames = async (convId, session, response, ctx) => {
 
     for (const line of lines) {
       if (!line.startsWith('data: ')) continue
+      let event
+      try { event = JSON.parse(line.slice(6)) } catch { continue }
       try {
-        applyStreamEvent(convId, session, JSON.parse(line.slice(6)), ctx)
-      } catch (e) { /* skip */ }
+        applyStreamEvent(convId, session, event, ctx)
+      } catch (e) {
+        // A state-machine bug must be visible, not silently drop the event.
+        console.error('SSE event handling failed', event?.type, e)
+      }
     }
   }
 }
@@ -1294,10 +1328,12 @@ const readStreamFrames = async (convId, session, response, ctx) => {
 // Per-event state transitions shared by send and attach; ctx carries the send-scoped values.
 const applyStreamEvent = (convId, session, event, ctx) => {
   const { goalMode, attempt, displayText, projectIds } = ctx
+  // A background conversation's stream must not yank the visible tab around.
+  const scrollIfActive = () => { if (convId === activeTabId.value) scrollToBottom() }
           if (event.type === 'user_question') {
             session.pendingQuestion = event.question
             robotEvent('task:waiting', { id: convId })
-            scrollToBottom()
+            scrollIfActive()
           } else if (event.type === 'runtime_progress') {
             if (event.heartbeat) return
             const name = event.agent_name || (event.runtime_role === 'CHILD' ? '协作 Agent' : '主 Agent')
@@ -1305,7 +1341,7 @@ const applyStreamEvent = (convId, session, event, ctx) => {
             const existing = event.action_id && event.status === 'running' && session.statusSteps.findLast(item => item.tool === event.action_id && !item._done)
             if (existing) existing.message = `${name} · ${event.message}`
             else appendStatusStep(session.statusSteps, { status: event.status === 'error' ? 'runtime_error' : event.status === 'completed' ? 'runtime_done' : 'runtime_start', tool: event.action_id, agent_name: name, sources: event.sources || [], data_result: event.data_result, icon: event.status === 'error' ? 'error' : 'thinking' }, `${name} · ${event.message}`)
-            scrollToBottom()
+            scrollIfActive()
           } else if (event.type === 'runtime_prompt') {
             const step = session.statusSteps.findLast(item => item.tool === event.action_id)
             if (step && event.prompt_ref) (step.prompts ||= []).push(event.prompt_ref)
@@ -1316,7 +1352,7 @@ const applyStreamEvent = (convId, session, event, ctx) => {
               session.statusSteps.push(step)
             }
             step.draft = (step.draft || '') + (event.content || '')
-            scrollToBottom()
+            scrollIfActive()
           } else if (event.type === 'runtime_usage') {
             const key = `${event.agent_id}:${event.action_id}`
             session.runtimeUsage[key] = { agent_name: event.agent_name || 'Agent', agent_id: event.agent_id, ...(event.stats || {}) }
@@ -1386,18 +1422,18 @@ const applyStreamEvent = (convId, session, event, ctx) => {
             }
           } else if (event.type === 'token') {
             session.streamContent += event.content
-            scrollToBottom()
+            scrollIfActive()
           } else if (event.type === 'tool_call') {
             session.streamContent += `\n\n正在查询「${event.tool}」...\n`
-            scrollToBottom()
+            scrollIfActive()
           } else if (event.type === 'tool_result') {
             // Remove the "querying" line and append result preview
             session.streamContent = session.streamContent.replace(/\n\n正在查询「[^」]*」\.\.\.\n$/, '')
-            scrollToBottom()
+            scrollIfActive()
           } else if (event.type === 'assistant_message') {
             // Collaboration: target agent response becomes the final answer
             session.streamContent = event.content || ''
-            scrollToBottom()
+            scrollIfActive()
           } else if (event.type === 'done') {
             ctx.markCompleted()
             session.sending = goalMode
@@ -1418,18 +1454,27 @@ const applyStreamEvent = (convId, session, event, ctx) => {
             meta.execution_goal = displayText
             meta.execution_usage = Object.values(session.runtimeUsage || {}).length ? Object.values(session.runtimeUsage || {}) : (event.stats?.token_count != null ? [{ agent_name: '主 Agent', agent_id: 'main', ...event.stats }] : [])
             if (event.collaborations?.length) meta.collaborations = event.collaborations
-            if (event.artifacts?.length) { meta.artifacts = event.artifacts; refreshWorkspace() }
+            if (event.artifacts?.length) { meta.artifacts = event.artifacts; if (convId === activeTabId.value) refreshWorkspace() }
             if (event.debug_trace?.length) meta.debug_trace = event.debug_trace
             else if (session.liveDebug.length) meta.debug_trace = [...session.liveDebug]
-            session.messages.push({
-              id: event.id,
-              role: 'assistant',
-              content: event.content || session.streamContent || '（无回复）',
-              _steps: [...session.statusSteps],
-              metadata_json: Object.keys(meta).length ? meta : null,
-              created_at: new Date().toISOString(),
-              _collabResults: session.collabResults.length > 0 ? [...session.collabResults] : null,
-            })
+            // Attach replays finished hubs too: when history already contains this
+            // reply, refresh it in place instead of pushing a duplicate bubble.
+            const existing = event.id ? session.messages.find(m => m.id === event.id) : null
+            if (existing) {
+              existing.content = event.content || existing.content
+              existing._steps = [...session.statusSteps]
+              existing.metadata_json = Object.keys(meta).length ? { ...(existing.metadata_json || {}), ...meta } : existing.metadata_json
+            } else {
+              session.messages.push({
+                id: event.id,
+                role: 'assistant',
+                content: event.content || session.streamContent || '（无回复）',
+                _steps: [...session.statusSteps],
+                metadata_json: Object.keys(meta).length ? meta : null,
+                created_at: new Date().toISOString(),
+                _collabResults: session.collabResults.length > 0 ? [...session.collabResults] : null,
+              })
+            }
             session.collabResults = []
             session.collabPending = []
             // Mark unread if this tab is not active
@@ -1449,16 +1494,20 @@ const applyStreamEvent = (convId, session, event, ctx) => {
 // dropped, so reopening the conversation replays buffered frames and follows
 // the reply live. No-op (404) when nothing is running.
 const attachLiveStream = async (convId, session) => {
-  if (!convId || session.isDraft || session.sending || session.streaming || controllers.has(convId)) return
+  if (!convId || session.isDraft || session.sending || session.streaming || controllers.has(convId)) return false
   const controller = new AbortController()
+  // Register before the await: two concurrent attaches must not both start a
+  // reader appending tokens to the same session.
+  controllers.set(convId, controller)
   let completed = false
+  let attached = false
   try {
     const response = await fetch(`${APP_BASE}/api/conversations/${convId}/messages/stream/attach`, {
       signal: controller.signal,
       headers: { 'X-Requested-With': 'Cortexa', 'X-Workspace-Id': currentWorkspace() },
     })
-    if (!response.ok || !response.headers.get('content-type')?.includes('text/event-stream')) return
-    controllers.set(convId, controller)
+    if (!response.ok || !response.headers.get('content-type')?.includes('text/event-stream')) return false
+    attached = true
     session.streaming = true
     session.streamContent = ''
     session.statusSteps = []
@@ -1480,11 +1529,17 @@ const attachLiveStream = async (convId, session) => {
       session.streamContent = ''
       // The producer persisted the final (or stopped-partial) reply; refetch is
       // authoritative and avoids rebuilding message metadata client-side.
-      try { session.messages = (await conversationApi.messages(convId)).data } catch { /* keep current */ }
+      try {
+        const { data } = await conversationApi.messages(convId)
+        // A new send may have started while this request was in flight; its
+        // optimistic message must not be wiped by the stale snapshot.
+        if (!session.sending && !session.streaming) session.messages = data
+      } catch { /* keep current */ }
       if (session.goal?.goal_id) { try { await refreshGoal(convId, session) } catch { /* keep */ } }
-      scrollToBottom()
+      if (convId === activeTabId.value) scrollToBottom()
     }
   }
+  return attached
 }
 
 const sendMessage = async (decision = null) => {
@@ -1673,6 +1728,8 @@ const sendMessage = async (decision = null) => {
   controllers.set(convId, controller)
   let completed = false
   let rejected = false
+  let conflict = false
+  const sentAt = Date.now()
 
   try {
     const response = await fetch(endpoint, {
@@ -1686,6 +1743,7 @@ const sendMessage = async (decision = null) => {
       let detail
       try { detail = (await response.json()).detail } catch {}
       if (response.status === 404) markConversationUnavailable(convId, session)
+      if (response.status === 409) conflict = true
       throw new Error(sendErrorMessage(response.status, detail))
     }
 
@@ -1708,10 +1766,11 @@ const sendMessage = async (decision = null) => {
   } finally {
     if (controllers.get(convId) !== controller) return
     controllers.delete(convId)
-    if (!completed && session.streamContent) {
-      session.messages.push({ role: 'assistant', content: session.streamContent, _steps: [...session.statusSteps], metadata_json: { stopped: controller.signal.aborted } })
+    const dropped = !completed && !rejected && !controller.signal.aborted
+    if (!completed && session.streamContent && !dropped) {
+      session.messages.push({ role: 'assistant', content: session.streamContent, _steps: [...session.statusSteps], metadata_json: { stopped: controller.signal.aborted, partial: !controller.signal.aborted } })
     }
-    if (!completed && !controller.signal.aborted && !session.streamError) session.streamError = '连接中断，请重试'
+    if (dropped) session.streamError = ''  // try a silent re-attach before surfacing an error
     if (rejected) {
       if (goalMode) session.pendingGoalRequest = null
       restoreRejectedSend(session, attempt)
@@ -1734,6 +1793,25 @@ const sendMessage = async (decision = null) => {
     if (completed) {
       session.liveDebug = []
       session.liveDebugPrompt = ''
+    }
+    if ((dropped || conflict) && !goalMode && !session.unavailable) {
+      // The detached producer keeps generating server-side after a dropped
+      // connection; follow it instead of stranding the reply (a retry POST
+      // would only hit 409 again).
+      const reattached = await attachLiveStream(convId, session)
+      if (!reattached && dropped) {
+        try {
+          const { data } = await conversationApi.messages(convId)
+          if (!session.sending && !session.streaming) session.messages = data
+          const saved = session.messages.some(m => m.role === 'user' && m.content === attempt.text && new Date(m.created_at).getTime() >= sentAt - 5000)
+          if (!saved) {
+            // The send never reached the server: give the text and files back.
+            restoreRejectedSend(session, attempt)
+            if (activeTabId.value === convId && !pendingFiles.value.length) pendingFiles.value = submittedFiles
+          }
+        } catch { /* keep current */ }
+        session.streamError ||= '连接中断，请重试'
+      }
     }
     scrollToBottom()
   }
@@ -1843,15 +1921,16 @@ const regenerateMessage = async (msgIdx) => {
   const session = curSession.value
   if (!session || !activeTabId.value || session.sending || session.streaming) return
   const lastMsg = session.messages[msgIdx]
-  if (lastMsg && lastMsg.role === 'assistant') {
-    session.messages.splice(msgIdx, 1)
-  }
   session.sending = true
   try {
     const { data } = await conversationApi.regenerate(activeTabId.value)
-    session.messages.push(data)
+    // Replace only after success: a failed regenerate must not destroy the
+    // original answer locally.
+    const idx = lastMsg && lastMsg.role === 'assistant' ? session.messages.indexOf(lastMsg) : -1
+    if (idx >= 0) session.messages.splice(idx, 1, data)
+    else session.messages.push(data)
   } catch (e) {
-    session.messages.push({ role: 'assistant', content: '重新生成失败: ' + (e.response?.data?.detail || e.message) })
+    session.streamError = '重新生成失败: ' + (e.response?.data?.detail || e.message)
   } finally {
     session.sending = false
     scrollToBottom()
@@ -1941,15 +2020,38 @@ const handleMessageScroll = () => {
   followBottom.value = container.scrollHeight - container.scrollTop - container.clientHeight < 80
   if (followBottom.value) hasNewContent.value = false
 }
+let scrollQueued = false
 const scrollToBottom = (force = false) => {
   if (force) followBottom.value = true
   if (!followBottom.value) { hasNewContent.value = true; return }
+  // Coalesce bursts of token events into one layout read/write per tick.
+  if (scrollQueued) return
+  scrollQueued = true
   nextTick(() => {
+    scrollQueued = false
     if (messagesContainer.value) messagesContainer.value.scrollTop = messagesContainer.value.scrollHeight
     hasNewContent.value = false
   })
 }
 watch(activeTabId, () => scrollToBottom(true))
+
+// Throttle the streaming bubble's markdown re-parse: parsing the whole growing
+// reply on every token is O(reply²); ~16fps is visually indistinguishable.
+const streamHtml = ref('')
+let streamHtmlTimer = null
+watch(streamContent, (val) => {
+  if (!val) {
+    if (streamHtmlTimer) { clearTimeout(streamHtmlTimer); streamHtmlTimer = null }
+    streamHtml.value = ''
+    return
+  }
+  if (streamHtmlTimer) return
+  streamHtmlTimer = setTimeout(() => {
+    streamHtmlTimer = null
+    streamHtml.value = formatMessage(curSession.value?.streamContent || '')
+  }, 60)
+})
+onBeforeUnmount(() => { if (streamHtmlTimer) clearTimeout(streamHtmlTimer) })
 
 const cleanStatusText = (value = '') => value.replace(/^[\p{Extended_Pictographic}\uFE0F\u200D✓✗●⏱\s]+/u, '').trim()
 const usageLabel = (stats) => {

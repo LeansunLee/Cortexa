@@ -55,13 +55,26 @@ const props = defineProps({ conversationId: String, message: Object, autoExtract
 const items = ref([]), busy = ref(false), error = ref(''), editing = ref(null), creatingManual = ref(false), acting = ref(false)
 let autoHandled = Boolean(props.autoExtract)
 let queuedLoad = Promise.resolve()
+// Every assistant message mounts one of these; opening an N-message chat fired
+// N identical candidates requests. Share one short-lived promise per conversation.
+const candidatesCache = new Map()
+const CANDIDATES_TTL = 5000
+function fetchCandidates(convId) {
+  const hit = candidatesCache.get(convId)
+  if (hit && Date.now() - hit.at < CANDIDATES_TTL) return hit.promise
+  const promise = workApi.candidates(convId).then(r => r.data).catch(e => { candidatesCache.delete(convId); throw e })
+  candidatesCache.set(convId, { at: Date.now(), promise })
+  return promise
+}
 async function runLoad() {
   if (!props.message.id) return
   busy.value = true; error.value = ''
   try {
-    let { data } = await workApi.candidates(props.conversationId)
-    if (props.autoExtract && !props.message.metadata_json?.work_extracted && !data.some(c => c.message_id === props.message.id))
+    let data = (await fetchCandidates(props.conversationId)).map(c => ({ ...c }))
+    if (props.autoExtract && !props.message.metadata_json?.work_extracted && !data.some(c => c.message_id === props.message.id)) {
       data = (await workApi.extract(props.conversationId, props.message.id)).data
+      candidatesCache.delete(props.conversationId)
+    }
     items.value = data.filter(c => c.message_id === props.message.id && c.status !== 'rejected')
     await Promise.all(items.value.filter(c => c.status === 'accepted' && c.work_id).map(async c => {
       try { c.work = (await workApi.get(c.work_id)).data } catch { /* Keep the saved suggestion visible if the work is unavailable. */ }
@@ -72,13 +85,14 @@ function load() {
   queuedLoad = queuedLoad.then(runLoad, runLoad)
   return queuedLoad
 }
-async function ignore(c) { acting.value = true; try { await workApi.ignore(c.id); items.value = items.value.filter(x => x.id !== c.id) } catch { error.value = '忽略失败，请重试' } finally { acting.value = false } }
+async function ignore(c) { acting.value = true; try { await workApi.ignore(c.id); candidatesCache.delete(props.conversationId); items.value = items.value.filter(x => x.id !== c.id) } catch { error.value = '忽略失败，请重试' } finally { acting.value = false } }
 function closeEditor() { editing.value = null; creatingManual.value = false }
 function saved(w) {
   if (editing.value) {
     const c = items.value.find(x => x.id === editing.value.id)
     if (c) { c.status = 'accepted'; c.work_id = w.id; c.work = w }
   }
+  candidatesCache.delete(props.conversationId)
   closeEditor()
 }
 onMounted(load)

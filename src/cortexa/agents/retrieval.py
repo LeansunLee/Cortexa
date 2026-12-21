@@ -74,10 +74,15 @@ def bounded_result(result, max_rows=1000, max_chars=120000):
         encoded = json.dumps(result, ensure_ascii=False, default=str)
         return result if len(encoded) <= max_chars else {"preview": encoded[:max_chars], "truncated": True}
     rows = []
+    # Track the serialized size incrementally; re-dumping the whole accumulated
+    # list per row was O(n²) and dominated large query results.
+    used = 2  # surrounding brackets
     for row in data[:max_rows]:
-        if len(json.dumps(rows + [row], ensure_ascii=False, default=str)) > max_chars:
+        size = len(json.dumps(row, ensure_ascii=False, default=str)) + (2 if rows else 0)
+        if used + size > max_chars:
             break
         rows.append(row)
+        used += size
     truncated = len(rows) < len(data)
     row_count = result.get("row_count", len(data))
     if not rows and not row_count:

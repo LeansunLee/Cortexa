@@ -25,9 +25,12 @@ class StreamHub:
         self.subscribers: set[asyncio.Queue] = set()
         self.task: asyncio.Task | None = None
         self.finished_at: float | None = None
+        # Reserved between registration and producer-task creation so two
+        # concurrent sends cannot both pass the "already generating" check.
+        self.reserved: bool = False
 
     def live(self) -> bool:
-        return self.task is not None and not self.task.done()
+        return self.reserved or (self.task is not None and not self.task.done())
 
     def publish(self, frame: str) -> None:
         self.events.append(frame)
